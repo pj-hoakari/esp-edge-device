@@ -39,5 +39,5 @@ typedef struct {
     unsigned width, height;
     esp_err_t last_open_error;
     int64_t last_valid_us;
-} camera_status_t;
-void camera_get_status(camera_status_t *status);
+} uvc_camera_status_t;
+void camera_get_status(uvc_camera_status_t *status);

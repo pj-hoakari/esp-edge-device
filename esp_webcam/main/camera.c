@@ -21,9 +21,9 @@ static uint32_t latest_sequence;
 static int64_t latest_at;
 static const char *TAG = "camera";
 static portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
-static camera_status_t status;
+static uvc_camera_status_t status;
 
-void camera_get_status(camera_status_t *out)
+void camera_get_status(uvc_camera_status_t *out)
 {
     portENTER_CRITICAL(&status_mux);
     *out = status;
@@ -196,7 +196,7 @@ static void camera_task(void *arg)
                          CONFIG_WEBCAM_CAMERA_FPS);
                 int64_t started = esp_timer_get_time();
                 int64_t progress_at = started;
-                camera_status_t snapshot;
+                uvc_camera_status_t snapshot;
                 camera_get_status(&snapshot);
                 uint32_t received = snapshot.frames_received;
                 while (xSemaphoreTake(unplugged, pdMS_TO_TICKS(500)) != pdTRUE) {
