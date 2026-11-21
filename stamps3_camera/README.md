@@ -65,6 +65,8 @@ Web Serial による管理 UI からのプロビジョニングも同じポー�
 
 - ローカルの tolo 環境（実物の IdP、Edge Bridge、Firebase Emulator、tolo-web develop）と HTTP を許可した開発用ビルドで、Device Authorization の承認、Firestore シグナリング、観測ページへの `jpeg` DataChannel での送信。送信は約 9fps（1 枚約 33KB、約 2.4Mbps）で、ACK は送信数とほぼ一致し、取りこぼしは 2.5 分で 1 枚。観測ページの再読み込み後は約 2.5 秒で再接続した
 
+- ステージング（`test.tolo.mercuryksm.net`）と通常のビルド（HTTPS 必須）で、Device Authorization の承認、`edge.tolo.mercuryksm.net` の Edge Bridge と Firestore を使ったシグナリング、観測ページへの送信（2026-11-21）。送信は約 9.8fps、取りこぼしは 85 秒で 2〜4 枚。送信中に `event_access` の更新と Firebase トークンの再発行が起きても止まらず、観測ページの再読み込み後は約 8 秒で再接続した。内部 RAM の空きの最小値は約 40KB
+
 ## 確かめていないこと
 
 - 802.1X/EAP のアクセスポイントへの接続（設定項目とビルドは `esp_webcam` と同じ）
@@ -72,9 +74,7 @@ Web Serial による管理 UI からのプロビジョニングも同じポー�
 
 ## 既知の問題
 
-ICE がつながらないセッションを受けると、内部 RAM の空きが約 120KB から約 16KB まで下がり、Wi-Fi の接続を保ったままゲートウェイにも届かなくなる。
-再起動するまで戻らない。
-観測ページを開いたブラウザで 2 回起きた（最初の接続と、ヘッドレスの Chrome からの接続）。
-つながったセッションでも、内部 RAM の空きの最小値は約 15KB まで下がる。
-
 通信が止まっている間にトークンの更新が始まり、そのまま再起動すると、起動時に `refresh was interrupted; reapproval required` となって再承認が要る。
+
+ICE がつながらないセッションの peer を閉じずにいると、ESP が STUN を送り続け、Wi-Fi の接続を保ったままゲートウェイにも届かなくなっていた。
+`main.c` は、offer から 30 秒たっても DataChannel が開いていない peer を閉じる。
