@@ -67,6 +67,8 @@ Web Serial による管理 UI からのプロビジョニングも同じポー�
 
 - ステージング（`test.tolo.mercuryksm.net`）と通常のビルド（HTTPS 必須）で、Device Authorization の承認、`edge.tolo.mercuryksm.net` の Edge Bridge と Firestore を使ったシグナリング、観測ページへの送信（2026-11-21）。送信は約 9.8fps、取りこぼしは 85 秒で 2〜4 枚。送信中に `event_access` の更新と Firebase トークンの再発行が起きても止まらず、観測ページの再読み込み後は約 8 秒で再接続した。内部 RAM の空きの最小値は約 40KB
 
+- 通常のビルドで、ステージングに接続したまま 30 分間無操作で動かし、再起動・panic・警告がなく、`event_access` の更新を 2 回経ても Wi-Fi・クラウドの設定と承認が残ることを確かめた（2026-11-21）
+
 ## 確かめていないこと
 
 - 802.1X/EAP のアクセスポイントへの接続（設定項目とビルドは `esp_webcam` と同じ）
