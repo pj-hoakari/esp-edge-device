@@ -45,8 +45,8 @@ cd stamps3_camera/build
 esptool --chip esp32s3 -p /dev/cu.usbmodem101 -b 460800 write-flash "@flash_args"
 ```
 
-別のファームウェアが入っていた本体では、`nvs` と `nvs_keys` に残ったデータで NVS の暗号化鍵を読めないことがある。
-初回だけ `esptool --chip esp32s3 -p /dev/cu.usbmodem101 erase-flash` で全消去してから書き込む。
+別のファームウェアが入っていた本体には、`nvs` と `nvs_keys` に暗号化と無関係なデータが残っている。
+初回は `esptool --chip esp32s3 -p /dev/cu.usbmodem101 erase-flash` で全消去してから書き込んだ。
 
 書き込みに応答しないときは、G0 ボタンを押したまま USB-C を抜き差ししてダウンロードモードにする。
 
@@ -59,6 +59,7 @@ Web Serial による管理 UI からのプロビジョニングも同じポー�
 ## 確認したこと（2026-11-21）
 
 - 起動、Octal PSRAM、NVS の暗号化、USB Serial/JTAG でのコンソール操作
+- `protocols` で EAP-TLS、PEAP、TTLS（EAP、MSCHAPv2、MSCHAP、PAP、CHAP）と WPA/WPA2/WPA3/Suite-B が使えること、Web Serial の JSON（`status`）に応答すること
 - OV3660 から 1280×720 の JPEG を約 17fps で取得し、寸法検証で捨てたフレームが 0 枚（1 枚約 31KB、場面で変わる）
 - WPA2 Personal の Wi-Fi に接続し、接続中も取得が約 17fps で続く
 
