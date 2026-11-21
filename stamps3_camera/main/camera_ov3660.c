@@ -65,8 +65,10 @@ static void capture_task(void *arg)
         esp_camera_fb_return(fb);
         int64_t now = esp_timer_get_time();
         if (now - window >= 10000000) {
-            ESP_LOGI(TAG, "captured %.1f fps, rejected %u, last %u bytes",
-                     captured * 1e6 / (now - window), (unsigned)rejected, (unsigned)latest_size);
+            ESP_LOGI(TAG, "captured %.1f fps, rejected %u, last %u bytes, internal free %u min %u",
+                     captured * 1e6 / (now - window), (unsigned)rejected, (unsigned)latest_size,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
             captured = 0; rejected = 0; window = now;
         }
     }
