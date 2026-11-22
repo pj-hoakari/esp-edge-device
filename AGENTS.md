@@ -22,9 +22,9 @@ KiCad の基板設計と ESP-IDF ファームウェアを同じリポジトリ�
 - `docs/` — 設計判断・調査・実機検証の記録。一覧は `docs/README.md`。
 - `viewer-server/` — 旧 HTTP シグナリング方式。現在は未使用。変更対象にしない。
 - `esp_webcam/vendor/` — esp-usb と esp-webrtc-solution の submodule。直接編集しない。
-- `stamps3_camera/` — M5StampS3 Bat と OV3660（A182）の版。送信・認可・設定は
-  `esp_webcam/main/` のソースを共有し、カメラと起動処理だけを持つ。手順は
-  `stamps3_camera/README.md`。
+- `stamps3_camera/` — M5StampS3 Bat と OV3660（A182）の版。認可・設定は
+  `esp_webcam/main/` のソースを共有し、カメラ、起動処理、依頼に応じたバースト送信を
+  持つ。手順と DataChannel の契約は `stamps3_camera/README.md`。
 
 現行の前提:
 

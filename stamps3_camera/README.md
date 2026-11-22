@@ -1,18 +1,43 @@
 # stamps3_camera
 
-M5StampS3 Bat（M5STACK-S015）に Stamp-AddOn Cam3660（M5STACK-A182、OV3660）を付けた構成で、1280×720 の JPEG を `esp_webcam` と同じ `jpeg` DataChannel（JPG1 形式）で観測ページへ送るファームウェア。
-観測ページのバースト観測は、この JPEG の流れから一定間隔でフレームを取り出して推論する。
+M5StampS3 Bat（M5STACK-S015）に Stamp-AddOn Cam3660（M5STACK-A182、OV3660）を付けた構成で、観測ページの依頼を受けたときだけ 1280×720 の JPEG をバーストで送るファームウェア。
+JPEG は `esp_webcam` と同じ `jpeg` DataChannel（JPG1 形式）で送るが、常時は送らない。
 
-送信（`main.c`）、認可、Edge Bridge 経由の Firestore シグナリング、シリアルでのネットワーク・クラウド設定、802.1X/EAP は `../esp_webcam/main/` のソースをそのまま使う。
-StampS3 固有のコードは `main/` の 2 ファイルである。
+認可、Edge Bridge 経由の Firestore シグナリング、シリアルでのネットワーク・クラウド設定、802.1X/EAP は `../esp_webcam/main/` のソースをそのまま使う。
+送信は `esp_webcam/main/main.c` を使わず、StampS3 固有の `main/burst_sender.c` が受け持つ。
 
 | ファイル | 役割 |
 |---|---|
 | `main/stamps3_main.c` | 起動順序（NVS、シリアル設定、カメラ、Wi-Fi、WebRTC） |
 | `main/camera_ov3660.c` | esp32-camera で OV3660 から 720p の JPEG を取り込み、寸法と構造を検証して最新の 1 枚を `camera_read_frame` に渡す |
+| `main/burst_sender.c` | WebRTC の peer を持ち、依頼に応じてバーストを送る |
+| `main/burst.c` | 依頼の解析とバーストの撮影時刻の管理（ホストテストあり） |
+| `main/local_signaling.c` | 開発用。LAN の HTTP で SDP offer を受ける |
+| `tools/burst_console.py` | 開発用。観測ページの代わりにバーストを依頼して検証する |
+
+## バースト観測の DataChannel 契約
+
+観測ページが作る `control`（reliable、ordered）と、ESP が作る `jpeg`（unordered、再送 0）の 2 本を使う。
+依頼と完了通知は取りこぼすと先に進めないので `control` に載せ、フレームは従来どおり `jpeg` に載せる。
+
+| 向き | チャネル | メッセージ | 意味 |
+|---|---|---|---|
+| ページ → ESP | `control` | `BURST:<id>:<枚数>:<間隔ms>` | バーストの依頼。枚数 1〜10、間隔 100〜2000ms。バースト中の依頼は無視する |
+| ページ → ESP | `control` | `PING` | 待機中の生存通知。3 秒ごとに送る |
+| ESP → ページ | `jpeg` | JPG1 の断片 | 1 枚目は依頼の直後、以降は依頼時刻から `間隔ms` ごと。フレーム ID はバーストをまたいで増え続ける |
+| ページ → ESP | `jpeg` | `ACK:<フレーム ID>` | 従来どおり。組み立てたフレームごとに返す |
+| ESP → ページ | `control` | `END:<id>:<送った枚数>` | バーストの完了。最後のフレームを送り終えてから送る |
+
+- ESP は、ページからのメッセージ（`PING`、`BURST`、`ACK`）が 10 秒途絶えると peer を閉じる。
+- 撮影の時刻に新しいフレームが取れない、または送信が 250ms を超えた枚は送らず、`END` の枚数が減る。
+- 識別子 `<id>` はページが決める。ESP は `END` で返すだけで、重複の検査はしない。
+- センサーはバーストの間も止めず、約 17fps で取り込み続ける。送るのは依頼された枚だけである。
+
+この契約に合わせた tolo-web の観測ページはまだない。
+現行の観測ページはこのファームウェアに接続しても依頼を送らないので、フレームが届かず約 12 秒ごとに再接続する。
 
 `esp_webcam` の HTTP 診断（`/status`、`/rtc-status`、`/stream` など）は載せていない。
-状態は `logs on` で出るログで見る（`camera: captured ... fps` と `webcam: sent ... frames`）。
+状態は `logs on` で出るログで見る（`camera: captured ... fps` と `burst: burst ... done`）。
 
 ## 対象と前提
 
@@ -50,6 +75,40 @@ esptool --chip esp32s3 -p /dev/cu.usbmodem101 -b 460800 write-flash "@flash_args
 
 書き込みに応答しないときは、G0 ボタンを押したまま USB-C を抜き差ししてダウンロードモードにする。
 
+## tolo-web なしでの検証
+
+`sdkconfig.local.defaults` で `CONFIG_STAMPS3_LOCAL_SIGNALING` を有効にしたビルドは、クラウドシグナリングを止め、80 番の `POST /offer` で SDP offer を受けて answer を返す。
+認可を経ずに LAN から接続できるので、開発時だけ使う。
+Wi-Fi・クラウドの設定と承認は NVS に残り、通常のビルドを書き戻せば元に戻る。
+
+```sh
+docker run --rm -v "$PWD":/project -w /project/stamps3_camera espressif/idf:v6.1 \
+  idf.py -B build-local -D SDKCONFIG=build-local/sdkconfig \
+  -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.local.defaults' set-target esp32s3 build
+cd stamps3_camera/build-local
+esptool --chip esp32s3 -p /dev/cu.usbmodem101 -b 460800 write-flash "@flash_args"
+cd ..
+uv run --with aiortc python tools/burst_console.py <ESP の IPv4> --silence --save /tmp/burst-frames
+```
+
+`burst_console.py` は観測ページの役で、`control` と `jpeg` を開き、JPG1 を組み立てて ACK を返し、待機中は `PING` を送る。
+次を確かめ、1 つでも外れたら終了コードが 1 になる。
+
+- 依頼の前にフレームが届かない
+- 依頼ごとに指定の枚数が届き、ESP の送信時刻の間隔の中央値が指定の ±50ms に入る
+- 依頼の間の待機中（既定 15 秒）にフレームが届かず、peer が開いたまま
+- バースト中の別の依頼は無視される
+- `--silence` のとき、`PING` を 12 秒止めると ESP が peer を閉じ、新しい offer で再びバーストできる
+
+ESP の IPv4 はシリアルの `show` で確かめる。
+枚数・間隔・回数・待機時間は `--count`、`--interval`、`--bursts`、`--idle` で変える。
+
+バーストのロジックのホストテストはリポジトリ直下で実行する。
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror stamps3_camera/tests/burst_test.c stamps3_camera/main/burst.c -o /tmp/burst_test && /tmp/burst_test
+```
+
 ## 設定
 
 USB-C のシリアルで行う。コマンドは `esp_webcam` と同じで、`help` で一覧を出す。
@@ -69,7 +128,11 @@ Web Serial による管理 UI からのプロビジョニングも同じポー�
 
 - 通常のビルドで、ステージングに接続したまま 30 分間無操作で動かし、再起動・panic・警告がなく、`event_access` の更新を 2 回経ても Wi-Fi・クラウドの設定と承認が残ることを確かめた（2026-11-21）
 
+- ローカルシグナリングのビルドと `burst_console.py --silence --idle 12` で、上の検証項目がすべて通ること（2026-11-22）。5 枚・300ms の依頼に 4 回とも 5 枚が届き、間隔の中央値は 299〜300ms、1 枚約 26KB。待機中の送信は 0 枚で、内部 RAM の空きの最小値は約 65KB
+
 ## 確かめていないこと
+
+- このファームウェアの通常のビルド（クラウドシグナリング）での観測ページとの接続。契約に合わせた観測ページがまだない
 
 - 802.1X/EAP のアクセスポイントへの接続（設定項目とビルドは `esp_webcam` と同じ）
 - バッテリー駆動時の消費電力と発熱
