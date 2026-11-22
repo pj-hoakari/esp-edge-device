@@ -22,7 +22,7 @@
 #include "sender_policy.h"
 #include "webrtc.h"
 
-#define PEER_SILENCE_US 10000000
+#define PEER_SILENCE_US 20000000
 #define CHANNEL_OPEN_TIMEOUT_US 30000000
 
 static const char *TAG = "burst";
@@ -71,9 +71,10 @@ static int on_state(esp_peer_state_t state, void *ctx)
     ESP_LOGI(TAG, "Peer state %d", state);
     if (state == ESP_PEER_STATE_DATA_CHANNEL_CONNECTED && !jpeg_channel_created) {
         esp_peer_data_channel_cfg_t ch = {
-            .type = ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_RETX,
+            .type = CONFIG_STAMPS3_JPEG_LIFETIME_MS ? ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_TIMEOUT
+                                                    : ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_RETX,
             .ordered = false, .label = "jpeg",
-            .max_retransmit_count = CONFIG_WEBCAM_DATACHANNEL_RETRANSMITS,
+            .max_packet_lifetime = CONFIG_STAMPS3_JPEG_LIFETIME_MS,
         };
         jpeg_channel_created = esp_peer_create_data_channel(peer, &ch) == 0;
     }
@@ -209,7 +210,7 @@ static void peer_task(void *arg)
         if (peer) esp_peer_main_loop(peer);
         int64_t now = esp_timer_get_time();
         if (peer && channel_open && now - last_inbound_us > PEER_SILENCE_US) {
-            ESP_LOGW(TAG, "No message from the viewer for 10 s; closing peer");
+            ESP_LOGW(TAG, "No message from the viewer for 20 s; closing peer");
             close_peer();
             size = 0;
         }
@@ -259,7 +260,7 @@ static void peer_task(void *arg)
                 offset += n;
                 packet_size = 0;
                 if (offset == size) {
-                    burst.sent++;
+                    burst_frame_sent(&burst, frame_id);
                     size = 0;
                 }
             } else {
@@ -280,8 +281,10 @@ static void peer_task(void *arg)
             esp_peer_data_frame_t data = {.type = ESP_PEER_DATA_CHANNEL_STRING,
                 .stream_id = control_stream_id, .data = (uint8_t *)end_message, .size = strlen(end_message)};
             int ret = esp_peer_send_data(peer, &data);
-            if (ret) ESP_LOGW(TAG, "%s: send %d", end_message, ret);
-            if (ret != ESP_PEER_ERR_WOULD_BLOCK) end_pending = false;
+            if (ret != ESP_PEER_ERR_WOULD_BLOCK) {
+                if (ret) ESP_LOGW(TAG, "%s: send %d", end_message, ret);
+                end_pending = false;
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(1));
     }

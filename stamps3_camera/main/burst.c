@@ -74,6 +74,13 @@ void burst_take_slot(burst_t *burst)
     if (burst->active && burst->slot < burst->count) burst->slot++;
 }
 
+void burst_frame_sent(burst_t *burst, uint32_t frame_id)
+{
+    if (!burst->sent) burst->first_frame = frame_id;
+    burst->last_frame = frame_id;
+    burst->sent++;
+}
+
 bool burst_complete(burst_t *burst, bool frame_in_flight)
 {
     if (!burst->active || frame_in_flight || burst->slot < burst->count) return false;
@@ -83,5 +90,6 @@ bool burst_complete(burst_t *burst, bool frame_in_flight)
 
 int burst_end_message(const burst_t *burst, char *out, size_t size)
 {
-    return snprintf(out, size, "END:%lu:%u", (unsigned long)burst->id, burst->sent);
+    return snprintf(out, size, "END:%lu:%u:%lu:%lu", (unsigned long)burst->id, burst->sent,
+                    (unsigned long)burst->first_frame, (unsigned long)burst->last_frame);
 }

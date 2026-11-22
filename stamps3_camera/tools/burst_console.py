@@ -11,7 +11,6 @@ from aiortc import RTCPeerConnection, RTCSessionDescription
 
 JPEG_CHUNK = 12000
 JPEG_MAX_FRAME = 256 * 1024
-PING_EVERY_S = 3.0
 
 
 def wrap_diff(a, b):
@@ -51,8 +50,9 @@ class JpegAssembler:
 
 
 class Console:
-    def __init__(self, device, save):
+    def __init__(self, device, save, ping_every):
         self.device = device
+        self.ping_every = ping_every
         self.save = save
         self.pc = RTCPeerConnection()
         self.channel = None
@@ -99,8 +99,8 @@ class Console:
 
     def on_control(self, message):
         if isinstance(message, str) and message.startswith("END:"):
-            _, bid, sent = message.split(":")
-            self.ends[int(bid)] = int(sent)
+            bid, sent, first, last = (int(v) for v in message.split(":")[1:])
+            self.ends[bid] = (sent, first, last)
             self.end_at[int(bid)] = time.monotonic()
             self.end_event.set()
 
@@ -125,7 +125,7 @@ class Console:
         while not self.closed.is_set():
             if self.pinging:
                 self.send("PING")
-            await asyncio.sleep(PING_EVERY_S)
+            await asyncio.sleep(self.ping_every)
 
     async def burst(self, bid, count, interval_ms):
         start = len(self.frames)
@@ -149,6 +149,7 @@ class Console:
 
 
 failures = []
+totals = {"requested": 0, "sent": 0, "received": 0}
 
 
 def check(ok, label):
@@ -157,14 +158,21 @@ def check(ok, label):
         failures.append(label)
 
 
-def report_burst(bid, count, interval_ms, sent, frames):
+def report_burst(bid, count, interval_ms, end, frames):
+    sent, first, last = end or (None, None, None)
+    totals["requested"] += count
+    totals["sent"] += sent or 0
+    totals["received"] += len(frames)
     spacing = [b[2] - a[2] for a, b in zip(frames, frames[1:])]
     arrival = [round((b[0] - a[0]) * 1000) for a, b in zip(frames, frames[1:])]
     sizes = [f[3] for f in frames]
-    print(f"burst {bid}: END sent={sent}, received={len(frames)}, device timestamp spacing ms={spacing}, "
+    print(f"burst {bid}: END sent={sent} ids={first}..{last}, received={len(frames)}, device timestamp spacing ms={spacing}, "
           f"arrival spacing ms={arrival}, sizes={sizes}")
     check(sent == count, f"burst {bid}: device reports {count} frames sent")
     check(len(frames) == count, f"burst {bid}: {count} frames assembled")
+    if sent:
+        inside = all(wrap_diff(f[1], first) >= 0 and wrap_diff(last, f[1]) >= 0 for f in frames)
+        check(inside, f"burst {bid}: received frame ids within the END range")
     if spacing:
         median = statistics.median(spacing)
         check(abs(median - interval_ms) <= 50, f"burst {bid}: median spacing {median} ms near {interval_ms} ms")
@@ -179,14 +187,14 @@ async def frames_during(console, seconds):
 async def run(args):
     if args.save:
         Path(args.save).mkdir(parents=True, exist_ok=True)
-    console = Console(args.device, args.save)
+    console = Console(args.device, args.save, args.ping_every)
     await console.connect()
     print("jpeg channel open")
     check(await frames_during(console, 3) == 0, "no frames before the first request")
     for i in range(args.bursts):
         bid = 1000 + i
-        sent, frames = await console.burst(bid, args.count, args.interval)
-        report_burst(bid, args.count, args.interval, sent, frames)
+        end, frames = await console.burst(bid, args.count, args.interval)
+        report_burst(bid, args.count, args.interval, end, frames)
         if i + 1 < args.bursts:
             idle = await frames_during(console, args.idle)
             check(idle == 0, f"no frames during {args.idle} s idle")
@@ -197,19 +205,20 @@ async def run(args):
 
     if args.silence:
         console.pinging = False
-        await asyncio.sleep(12)
+        await asyncio.sleep(args.silence_wait)
         console.pinging = True
-        sent, frames = await console.burst(99, args.count, args.interval)
-        check(sent is None and not frames, "device closed the peer after 12 s without a message")
+        end, frames = await console.burst(99, args.count, args.interval)
+        check(end is None and not frames, f"device closed the peer after {args.silence_wait} s without a message")
         await console.pc.close()
-        again = Console(args.device, args.save)
+        again = Console(args.device, args.save, args.ping_every)
         await again.connect()
-        sent, frames = await again.burst(1, args.count, args.interval)
-        report_burst(1, args.count, args.interval, sent, frames)
+        end, frames = await again.burst(1, args.count, args.interval)
+        report_burst(1, args.count, args.interval, end, frames)
         await again.pc.close()
     else:
         await console.pc.close()
     print(f"frames after END in total: {console.late_frames}")
+    print(f"frames requested {totals['requested']}, sent {totals['sent']}, received {totals['received']}")
     print("OK" if not failures else f"{len(failures)} check(s) failed")
     return 0 if not failures else 1
 
@@ -221,7 +230,9 @@ def main():
     parser.add_argument("--count", type=int, default=5)
     parser.add_argument("--interval", type=int, default=300)
     parser.add_argument("--idle", type=float, default=15)
+    parser.add_argument("--ping-every", type=float, default=3)
     parser.add_argument("--silence", action="store_true", help="stop PING, expect the device to close, reconnect")
+    parser.add_argument("--silence-wait", type=float, default=23)
     parser.add_argument("--save", help="directory for received JPEGs")
     args = parser.parse_args()
     sys.exit(asyncio.run(run(args)))

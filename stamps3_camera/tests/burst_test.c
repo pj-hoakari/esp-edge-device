@@ -62,14 +62,29 @@ static void test_a_request_during_a_burst_is_ignored(void)
     assert(!burst_start(&b, &other, 1) && b.id == 5);
     burst_slot_due(&b, 0);
     burst_take_slot(&b);
-    b.sent++;
+    burst_frame_sent(&b, 41);
     assert(burst_complete(&b, false));
 
     char end[BURST_END_SIZE];
     burst_end_message(&b, end, sizeof(end));
-    assert(strcmp(end, "END:5:1") == 0);
+    assert(strcmp(end, "END:5:1:41:41") == 0);
     assert(!burst_start(&b, &ping, 2));
     assert(burst_start(&b, &other, 2) && b.id == 6 && b.sent == 0 && b.slot == 0);
+}
+
+static void test_end_reports_the_sent_frame_range(void)
+{
+    burst_t b = {0};
+    peer_msg_t req = parse("BURST:4294967295:10:2000");
+    burst_start(&b, &req, 0);
+    char end[BURST_END_SIZE];
+    burst_end_message(&b, end, sizeof(end));
+    assert(strcmp(end, "END:4294967295:0:0:0") == 0);
+    burst_frame_sent(&b, 4294967294u);
+    burst_frame_sent(&b, 4294967295u);
+    burst_frame_sent(&b, 0);
+    burst_end_message(&b, end, sizeof(end));
+    assert(strcmp(end, "END:4294967295:3:4294967294:0") == 0);
 }
 
 int main(void)
@@ -78,5 +93,6 @@ int main(void)
     test_slots_follow_the_requested_spacing();
     test_a_slot_without_a_frame_is_skipped();
     test_a_request_during_a_burst_is_ignored();
+    test_end_reports_the_sent_frame_range();
     return 0;
 }
