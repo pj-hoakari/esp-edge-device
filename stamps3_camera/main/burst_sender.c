@@ -146,7 +146,7 @@ static int open_peer(void)
     esp_peer_default_cfg_t extra = {
         .agent_recv_timeout = 1,
         .keep_role = true,
-        .data_ch_cfg = {.cache_timeout = 250, .recv_cache_size = 16384, .send_cache_size = 131072},
+        .data_ch_cfg = {.cache_timeout = 250, .recv_cache_size = 16384, .send_cache_size = 65536},
     };
     bool use_stun = CONFIG_WEBCAM_STUN_URL[0] != '\0';
     esp_peer_cfg_t cfg = {
@@ -333,7 +333,8 @@ static void peer_task(void *arg)
                     release_head();
                 }
             } else {
-                if (ret != ESP_PEER_ERR_WOULD_BLOCK) {
+                if (ret != ESP_PEER_ERR_WOULD_BLOCK && ret != ESP_PEER_ERR_NO_MEM) {
+                    ESP_LOGW(TAG, "frame %" PRIu32 " chunk at %u: send %d", frame_id, (unsigned)offset, ret);
                     send_errors++;
                     size = 0;
                     release_head();
@@ -355,7 +356,7 @@ static void peer_task(void *arg)
             esp_peer_data_frame_t data = {.type = ESP_PEER_DATA_CHANNEL_STRING,
                 .stream_id = control_stream_id, .data = (uint8_t *)end_message, .size = strlen(end_message)};
             int ret = esp_peer_send_data(peer, &data);
-            if (ret != ESP_PEER_ERR_WOULD_BLOCK) {
+            if (ret != ESP_PEER_ERR_WOULD_BLOCK && ret != ESP_PEER_ERR_NO_MEM) {
                 if (ret) ESP_LOGW(TAG, "%s: send %d", end_message, ret);
                 end_pending = false;
             }
