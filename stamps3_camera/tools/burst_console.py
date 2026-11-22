@@ -1,0 +1,222 @@
+import argparse
+import asyncio
+import statistics
+import struct
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from aiortc import RTCPeerConnection, RTCSessionDescription
+
+JPEG_CHUNK = 12000
+JPEG_MAX_FRAME = 256 * 1024
+PING_EVERY_S = 3.0
+
+
+def wrap_diff(a, b):
+    return ((a - b + 2**31) % 2**32) - 2**31
+
+
+class JpegAssembler:
+    def __init__(self):
+        self.frames = {}
+        self.last = None
+
+    def push(self, buf):
+        if len(buf) <= 20 or len(buf) > JPEG_CHUNK + 20:
+            return None
+        magic, fid, total, offset, ts = struct.unpack_from("<4sIIII", buf)
+        length = len(buf) - 20
+        if magic != b"JPG1" or total < 4 or total > JPEG_MAX_FRAME or offset >= total:
+            return None
+        if offset % JPEG_CHUNK or length != min(JPEG_CHUNK, total - offset):
+            return None
+        if self.last is not None and wrap_diff(fid, self.last) <= 0:
+            return None
+        frame = self.frames.setdefault(fid, {"total": total, "parts": {}, "ts": ts})
+        if frame["total"] != total:
+            return None
+        frame["parts"][offset] = bytes(buf[20:])
+        if len(frame["parts"]) != -(-total // JPEG_CHUNK):
+            return None
+        del self.frames[fid]
+        data = b"".join(frame["parts"][k] for k in sorted(frame["parts"]))
+        if data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
+            return None
+        self.last = fid
+        for key in [k for k in self.frames if wrap_diff(fid, k) >= 0]:
+            del self.frames[key]
+        return fid, ts, data
+
+
+class Console:
+    def __init__(self, device, save):
+        self.device = device
+        self.save = save
+        self.pc = RTCPeerConnection()
+        self.channel = None
+        self.control = None
+        self.opened = asyncio.Event()
+        self.control_opened = asyncio.Event()
+        self.closed = asyncio.Event()
+        self.assembler = JpegAssembler()
+        self.frames = []
+        self.ends = {}
+        self.end_event = asyncio.Event()
+        self.pinging = True
+
+    async def connect(self):
+        self.control = self.pc.createDataChannel("control")
+        self.control.on("message", self.on_control)
+        self.control.on("open", self.control_opened.set)
+
+        @self.pc.on("datachannel")
+        def on_datachannel(channel):
+            if channel.label != "jpeg":
+                return
+            self.channel = channel
+            self.opened.set()
+            channel.on("message", self.on_message)
+            channel.on("close", self.closed.set)
+
+        @self.pc.on("connectionstatechange")
+        def on_state():
+            print(f"connection {self.pc.connectionState}")
+            if self.pc.connectionState in ("failed", "closed"):
+                self.closed.set()
+
+        await self.pc.setLocalDescription(await self.pc.createOffer())
+        request = urllib.request.Request(
+            f"http://{self.device}/offer", data=self.pc.localDescription.sdp.encode(),
+            headers={"Content-Type": "application/sdp"}, method="POST")
+        answer = await asyncio.to_thread(lambda: urllib.request.urlopen(request, timeout=15).read().decode())
+        await self.pc.setRemoteDescription(RTCSessionDescription(answer, "answer"))
+        await asyncio.wait_for(asyncio.gather(self.opened.wait(), self.control_opened.wait()), 20)
+        asyncio.ensure_future(self.ping_loop())
+
+    def on_control(self, message):
+        if isinstance(message, str) and message.startswith("END:"):
+            _, bid, sent = message.split(":")
+            self.ends[int(bid)] = int(sent)
+            self.end_event.set()
+
+    def on_message(self, message):
+        if isinstance(message, str):
+            return
+        frame = self.assembler.push(message)
+        if not frame:
+            return
+        fid, ts, data = frame
+        self.frames.append((time.monotonic(), fid, ts, len(data)))
+        if self.channel.readyState == "open":
+            self.channel.send(f"ACK:{fid}")
+        if self.save:
+            Path(self.save, f"{fid:06d}.jpg").write_bytes(data)
+
+    def send(self, text):
+        if self.control.readyState == "open":
+            self.control.send(text)
+
+    async def ping_loop(self):
+        while not self.closed.is_set():
+            if self.pinging:
+                self.send("PING")
+            await asyncio.sleep(PING_EVERY_S)
+
+    async def burst(self, bid, count, interval_ms):
+        start = len(self.frames)
+        self.ends.pop(bid, None)
+        deadline = count * interval_ms / 1000 + 3
+        self.end_event.clear()
+        self.send(f"BURST:{bid}:{count}:{interval_ms}")
+        try:
+            while bid not in self.ends:
+                await asyncio.wait_for(self.end_event.wait(), deadline)
+                self.end_event.clear()
+        except asyncio.TimeoutError:
+            print(f"burst {bid}: no END after {deadline:.1f} s")
+        await asyncio.sleep(0.3)
+        return self.ends.get(bid), self.frames[start:]
+
+
+failures = []
+
+
+def check(ok, label):
+    print(("PASS " if ok else "FAIL ") + label)
+    if not ok:
+        failures.append(label)
+
+
+def report_burst(bid, count, interval_ms, sent, frames):
+    spacing = [b[2] - a[2] for a, b in zip(frames, frames[1:])]
+    sizes = [f[3] for f in frames]
+    print(f"burst {bid}: END sent={sent}, received={len(frames)}, device spacing ms={spacing}, "
+          f"sizes={sizes}")
+    check(sent == count, f"burst {bid}: device reports {count} frames sent")
+    check(len(frames) == count, f"burst {bid}: {count} frames assembled")
+    if spacing:
+        median = statistics.median(spacing)
+        check(abs(median - interval_ms) <= 50, f"burst {bid}: median spacing {median} ms near {interval_ms} ms")
+
+
+async def frames_during(console, seconds):
+    before = len(console.frames)
+    await asyncio.sleep(seconds)
+    return len(console.frames) - before
+
+
+async def run(args):
+    if args.save:
+        Path(args.save).mkdir(parents=True, exist_ok=True)
+    console = Console(args.device, args.save)
+    await console.connect()
+    print("jpeg channel open")
+    check(await frames_during(console, 3) == 0, "no frames before the first request")
+    for i in range(args.bursts):
+        bid = 1000 + i
+        sent, frames = await console.burst(bid, args.count, args.interval)
+        report_burst(bid, args.count, args.interval, sent, frames)
+        if i + 1 < args.bursts:
+            idle = await frames_during(console, args.idle)
+            check(idle == 0, f"no frames during {args.idle} s idle")
+            check(console.channel.readyState == "open", f"peer kept open through {args.idle} s idle")
+    console.send(f"BURST:1:{args.count}:{args.interval}")
+    console.send(f"BURST:2:{args.count}:{args.interval}")
+    await asyncio.sleep(args.count * args.interval / 1000 + 1.5)
+    check(1 in console.ends and 2 not in console.ends, "a request during a burst is ignored")
+
+    if args.silence:
+        console.pinging = False
+        await asyncio.sleep(12)
+        console.pinging = True
+        sent, frames = await console.burst(99, args.count, args.interval)
+        check(sent is None and not frames, "device closed the peer after 12 s without a message")
+        await console.pc.close()
+        again = Console(args.device, args.save)
+        await again.connect()
+        sent, frames = await again.burst(1, args.count, args.interval)
+        report_burst(1, args.count, args.interval, sent, frames)
+        await again.pc.close()
+    else:
+        await console.pc.close()
+    print("OK" if not failures else f"{len(failures)} check(s) failed")
+    return 0 if not failures else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Act as the observation page for a StampS3 burst camera")
+    parser.add_argument("device", help="device IPv4 address")
+    parser.add_argument("--bursts", type=int, default=3)
+    parser.add_argument("--count", type=int, default=5)
+    parser.add_argument("--interval", type=int, default=300)
+    parser.add_argument("--idle", type=float, default=15)
+    parser.add_argument("--silence", action="store_true", help="stop PING, expect the device to close, reconnect")
+    parser.add_argument("--save", help="directory for received JPEGs")
+    args = parser.parse_args()
+    sys.exit(asyncio.run(run(args)))
+
+
+if __name__ == "__main__":
+    main()

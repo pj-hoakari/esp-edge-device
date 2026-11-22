@@ -5,4 +5,7 @@ config STAMPS3_JPEG_QUALITY
     int "OV3660 JPEG quality (lower is better and larger)"
     range 4 63
     default 12
+config STAMPS3_LOCAL_SIGNALING
+    bool "Accept SDP offers on local HTTP /offer instead of cloud signaling (development only)"
+    default n
 endmenu
