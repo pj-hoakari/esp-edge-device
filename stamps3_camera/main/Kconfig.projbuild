@@ -5,10 +5,18 @@ config STAMPS3_JPEG_QUALITY
     int "OV3660 JPEG quality (lower is better and larger)"
     range 4 63
     default 12
+config STAMPS3_JPEG_RELIABLE
+    bool "Retransmit jpeg DataChannel chunks until delivered"
+    default y
 config STAMPS3_JPEG_LIFETIME_MS
     int "jpeg DataChannel retransmit lifetime in ms (0 = send each chunk once)"
+    depends on !STAMPS3_JPEG_RELIABLE
     range 0 2000
     default 500
+config STAMPS3_FRAME_SEND_BUDGET_MS
+    int "Drop a burst frame that is not queued in full within this time (ms)"
+    range 100 2000
+    default 600
 config STAMPS3_LOCAL_SIGNALING
     bool "Accept SDP offers on local HTTP /offer instead of cloud signaling (development only)"
     default n

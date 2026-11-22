@@ -24,6 +24,7 @@
 
 #define PEER_SILENCE_US 20000000
 #define CHANNEL_OPEN_TIMEOUT_US 30000000
+#define SEND_BUDGET_US ((int64_t)CONFIG_STAMPS3_FRAME_SEND_BUDGET_MS * 1000)
 
 static const char *TAG = "burst";
 static esp_peer_handle_t peer;
@@ -42,7 +43,7 @@ static int64_t last_inbound_us;
 static burst_t burst;
 static char end_message[BURST_END_SIZE];
 static bool end_pending;
-static uint32_t acked_frames, dropped_frames, send_errors;
+static uint32_t acked_frames, dropped_frames, send_errors, max_send_ms;
 static char stun_url[] = CONFIG_WEBCAM_STUN_URL;
 static esp_peer_ice_server_cfg_t ice_server = {.stun_url = stun_url};
 typedef struct { char *sdp; char session_id[64]; } command_t;
@@ -71,10 +72,14 @@ static int on_state(esp_peer_state_t state, void *ctx)
     ESP_LOGI(TAG, "Peer state %d", state);
     if (state == ESP_PEER_STATE_DATA_CHANNEL_CONNECTED && !jpeg_channel_created) {
         esp_peer_data_channel_cfg_t ch = {
+#if CONFIG_STAMPS3_JPEG_RELIABLE
+            .type = ESP_PEER_DATA_CHANNEL_RELIABLE,
+#else
             .type = CONFIG_STAMPS3_JPEG_LIFETIME_MS ? ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_TIMEOUT
                                                     : ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_RETX,
-            .ordered = false, .label = "jpeg",
             .max_packet_lifetime = CONFIG_STAMPS3_JPEG_LIFETIME_MS,
+#endif
+            .ordered = false, .label = "jpeg",
         };
         jpeg_channel_created = esp_peer_create_data_channel(peer, &ch) == 0;
     }
@@ -231,7 +236,7 @@ static void peer_task(void *arg)
                 frame_id++;
             }
         }
-        if (size && now - send_since > SENDER_FRAME_BUDGET_US) {
+        if (size && now - send_since > SEND_BUDGET_US) {
             dropped_frames++;
             size = 0;
         }
@@ -239,7 +244,7 @@ static void peer_task(void *arg)
         for (int chunk = 0; size && !peer_authorization_blocked() && chunk < SENDER_BURST_CHUNKS; chunk++) {
             now = esp_timer_get_time();
             if (now - burst_start_us >= SENDER_BURST_US) break;
-            if (now - send_since > SENDER_FRAME_BUDGET_US) {
+            if (now - send_since > SEND_BUDGET_US) {
                 dropped_frames++;
                 size = 0;
                 break;
@@ -261,6 +266,8 @@ static void peer_task(void *arg)
                 packet_size = 0;
                 if (offset == size) {
                     burst_frame_sent(&burst, frame_id);
+                    uint32_t took = (uint32_t)((esp_timer_get_time() - send_since) / 1000);
+                    if (took > max_send_ms) max_send_ms = took;
                     size = 0;
                 }
             } else {
@@ -274,8 +281,9 @@ static void peer_task(void *arg)
         if (channel_open && burst_complete(&burst, size != 0)) {
             burst_end_message(&burst, end_message, sizeof(end_message));
             end_pending = true;
-            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", drop %" PRIu32 ", err %" PRIu32,
-                     burst.id, burst.sent, burst.count, acked_frames, dropped_frames, send_errors);
+            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", drop %" PRIu32 ", err %" PRIu32 ", max send %" PRIu32 " ms",
+                     burst.id, burst.sent, burst.count, acked_frames, dropped_frames, send_errors, max_send_ms);
+            max_send_ms = 0;
         }
         if (control_open && end_pending) {
             esp_peer_data_frame_t data = {.type = ESP_PEER_DATA_CHANNEL_STRING,

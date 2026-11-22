@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import random
 import statistics
 import struct
 import sys
@@ -50,8 +51,10 @@ class JpegAssembler:
 
 
 class Console:
-    def __init__(self, device, save, ping_every):
+    def __init__(self, device, save, ping_every, loss=0.0):
         self.device = device
+        self.loss = loss
+        self.dropped = 0
         self.ping_every = ping_every
         self.save = save
         self.pc = RTCPeerConnection()
@@ -95,6 +98,18 @@ class Console:
         answer = await asyncio.to_thread(lambda: urllib.request.urlopen(request, timeout=15).read().decode())
         await self.pc.setRemoteDescription(RTCSessionDescription(answer, "answer"))
         await asyncio.wait_for(asyncio.gather(self.opened.wait(), self.control_opened.wait()), 20)
+        if self.loss:
+            ice = self.pc.sctp.transport.transport
+            recv = ice._recv
+
+            async def lossy_recv():
+                while True:
+                    data = await recv()
+                    if random.random() >= self.loss:
+                        return data
+                    self.dropped += 1
+
+            ice._recv = lossy_recv
         asyncio.ensure_future(self.ping_loop())
 
     def on_control(self, message):
@@ -187,7 +202,7 @@ async def frames_during(console, seconds):
 async def run(args):
     if args.save:
         Path(args.save).mkdir(parents=True, exist_ok=True)
-    console = Console(args.device, args.save, args.ping_every)
+    console = Console(args.device, args.save, args.ping_every, args.loss)
     await console.connect()
     print("jpeg channel open")
     check(await frames_during(console, 3) == 0, "no frames before the first request")
@@ -210,7 +225,7 @@ async def run(args):
         end, frames = await console.burst(99, args.count, args.interval)
         check(end is None and not frames, f"device closed the peer after {args.silence_wait} s without a message")
         await console.pc.close()
-        again = Console(args.device, args.save, args.ping_every)
+        again = Console(args.device, args.save, args.ping_every, args.loss)
         await again.connect()
         end, frames = await again.burst(1, args.count, args.interval)
         report_burst(1, args.count, args.interval, end, frames)
@@ -218,7 +233,8 @@ async def run(args):
     else:
         await console.pc.close()
     print(f"frames after END in total: {console.late_frames}")
-    print(f"frames requested {totals['requested']}, sent {totals['sent']}, received {totals['received']}")
+    print(f"frames requested {totals['requested']}, sent {totals['sent']}, received {totals['received']}, "
+          f"datagrams dropped {console.dropped}")
     print("OK" if not failures else f"{len(failures)} check(s) failed")
     return 0 if not failures else 1
 
@@ -231,6 +247,7 @@ def main():
     parser.add_argument("--interval", type=int, default=300)
     parser.add_argument("--idle", type=float, default=15)
     parser.add_argument("--ping-every", type=float, default=3)
+    parser.add_argument("--loss", type=float, default=0, help="drop this fraction of received datagrams after the channels open")
     parser.add_argument("--silence", action="store_true", help="stop PING, expect the device to close, reconnect")
     parser.add_argument("--silence-wait", type=float, default=23)
     parser.add_argument("--save", help="directory for received JPEGs")
