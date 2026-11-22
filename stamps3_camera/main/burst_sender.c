@@ -44,9 +44,14 @@ static burst_t burst;
 static char end_message[BURST_END_SIZE];
 static bool end_pending;
 static uint32_t acked_frames, dropped_frames, send_errors, max_send_ms;
-typedef struct { uint8_t *data; size_t size; int64_t captured_us; } queued_frame_t;
-static queued_frame_t queue[BURST_MAX_FRAMES];
-static unsigned queue_head, queue_tail, queue_peak;
+typedef struct { uint8_t *data; size_t size; int64_t captured_us; uint32_t generation; } queued_frame_t;
+typedef struct { burst_t burst; uint32_t generation; } capture_plan_t;
+static QueueHandle_t plans, captured;
+static atomic_uint generation;
+static atomic_uint capture_drops;
+static queued_frame_t sending;
+static bool capture_done;
+static unsigned queue_peak;
 static char stun_url[] = CONFIG_WEBCAM_STUN_URL;
 static esp_peer_ice_server_cfg_t ice_server = {.stun_url = stun_url};
 typedef struct { char *sdp; char session_id[64]; } command_t;
@@ -123,8 +128,11 @@ static int on_data(esp_peer_data_frame_t *f, void *ctx)
         if ((int32_t)(msg.id - frame_id) > 0) return 0;
         acked_frames++;
     } else if (msg.kind == PEER_MSG_BURST) {
-        if (from_control && burst_start(&burst, &msg, now))
+        if (from_control && burst_start(&burst, &msg, now)) {
+            capture_plan_t plan = {burst, atomic_load(&generation)};
+            xQueueOverwrite(plans, &plan);
             ESP_LOGI(TAG, "burst %" PRIu32 ": %u frames every %u ms", msg.id, msg.count, msg.interval_ms);
+        }
     } else if (msg.kind == PEER_MSG_INVALID) {
         return 0;
     }
@@ -170,15 +178,50 @@ static void clear_answer(void)
 
 static void release_head(void)
 {
-    heap_caps_free(queue[queue_head].data);
-    queue[queue_head].data = NULL;
-    queue_head++;
+    heap_caps_free(sending.data);
+    sending.data = NULL;
 }
 
 static void drop_queue(void)
 {
-    while (queue_head < queue_tail) release_head();
-    queue_head = queue_tail = 0;
+    atomic_fetch_add(&generation, 1);
+    release_head();
+    queued_frame_t f;
+    while (xQueueReceive(captured, &f, 0) == pdTRUE) heap_caps_free(f.data);
+    capture_done = false;
+}
+
+static void capture_task(void *arg)
+{
+    uint8_t *scratch = heap_caps_malloc(JPEG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    assert(scratch);
+    for (;;) {
+        capture_plan_t plan;
+        xQueueReceive(plans, &plan, portMAX_DELAY);
+        burst_t *b = &plan.burst;
+        camera_frame_info_t info = {0};
+        while (atomic_load(&generation) == plan.generation && b->slot < b->count) {
+            int64_t now = esp_timer_get_time();
+            if (!burst_slot_due(b, now)) {
+                int64_t wait = b->start_us + (int64_t)b->slot * b->interval_ms * 1000 - now;
+                vTaskDelay(wait > 1000 ? pdMS_TO_TICKS(wait / 1000) : 1);
+                continue;
+            }
+            size_t n = camera_read_frame(scratch, &info);
+            if (!n || now - info.captured_us > SENDER_FRAME_BUDGET_US) {
+                vTaskDelay(1);
+                continue;
+            }
+            burst_take_slot(b);
+            queued_frame_t f = {heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), n,
+                                info.captured_us, plan.generation};
+            if (!f.data) { atomic_fetch_add(&capture_drops, 1); continue; }
+            memcpy(f.data, scratch, n);
+            xQueueSend(captured, &f, portMAX_DELAY);
+        }
+        queued_frame_t end = {.generation = plan.generation};
+        xQueueSend(captured, &end, portMAX_DELAY);
+    }
 }
 
 static void close_peer(void)
@@ -195,12 +238,9 @@ static void close_peer(void)
 
 static void peer_task(void *arg)
 {
-    uint8_t *scratch = heap_caps_malloc(JPEG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *packet = heap_caps_malloc(JPEG_CHUNK + 20, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    assert(scratch && packet);
-    const uint8_t *frame = NULL;
+    assert(packet);
     size_t size = 0, offset = 0, packet_size = 0;
-    camera_frame_info_t info = {0};
     int64_t send_since = 0, opened_at = 0;
     ESP_ERROR_CHECK(esp_peer_pre_generate_cert());
     for (;;) {
@@ -215,7 +255,7 @@ static void peer_task(void *arg)
         if (xQueueReceive(commands, &cmd, 0) == pdTRUE) {
             close_peer();
             memcpy(active_session_id, cmd.session_id, sizeof(active_session_id));
-            size = 0; offset = 0; packet_size = 0; info.sequence = 0;
+            size = 0; offset = 0; packet_size = 0;
             acked_frames = 0; dropped_frames = 0; send_errors = 0;
             clear_answer();
             if (!peer_authorization_blocked() && cmd.sdp && open_peer() == 0) {
@@ -243,26 +283,15 @@ static void peer_task(void *arg)
             size = 0;
         }
         if (!channel_open) { size = 0; burst = (burst_t){0}; end_pending = false; drop_queue(); }
-        if (!peer_authorization_blocked() && channel_open && queue_tail < BURST_MAX_FRAMES &&
-            burst_slot_due(&burst, now)) {
-            camera_frame_info_t got = info;
-            size_t n = camera_read_frame(scratch, &got);
-            info = got;
-            if (n && now - got.captured_us <= SENDER_FRAME_BUDGET_US) {
-                burst_take_slot(&burst);
-                uint8_t *copy = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                if (copy) {
-                    memcpy(copy, scratch, n);
-                    queue[queue_tail++] = (queued_frame_t){copy, n, got.captured_us};
-                    if (queue_tail - queue_head > queue_peak) queue_peak = queue_tail - queue_head;
-                } else {
-                    dropped_frames++;
-                }
-            }
-        }
-        if (!peer_authorization_blocked() && channel_open && !size && queue_head < queue_tail) {
-            frame = queue[queue_head].data;
-            size = queue[queue_head].size;
+        unsigned waiting = uxQueueMessagesWaiting(captured) + (size != 0);
+        if (waiting > queue_peak) queue_peak = waiting;
+        queued_frame_t f;
+        while (!peer_authorization_blocked() && channel_open && !size &&
+               xQueueReceive(captured, &f, 0) == pdTRUE) {
+            if (f.generation != atomic_load(&generation)) { heap_caps_free(f.data); continue; }
+            if (!f.data) { capture_done = true; burst.slot = burst.count; continue; }
+            sending = f;
+            size = f.size;
             offset = 0; packet_size = 0; send_since = now;
             frame_id++;
         }
@@ -286,8 +315,8 @@ static void peer_task(void *arg)
             if (!packet_size) {
                 memcpy(packet, "JPG1", 4);
                 put32(packet + 4, frame_id); put32(packet + 8, size);
-                put32(packet + 12, offset); put32(packet + 16, (uint32_t)(queue[queue_head].captured_us / 1000));
-                memcpy(packet + 20, frame + offset, n);
+                put32(packet + 12, offset); put32(packet + 16, (uint32_t)(sending.captured_us / 1000));
+                memcpy(packet + 20, sending.data + offset, n);
                 packet_size = n + 20;
             }
             esp_peer_data_frame_t data = {.type = ESP_PEER_DATA_CHANNEL_DATA,
@@ -312,15 +341,15 @@ static void peer_task(void *arg)
                 break;
             }
         }
-        if (channel_open && burst_complete(&burst, size != 0 || queue_head < queue_tail)) {
+        if (channel_open && burst_complete(&burst, size != 0 || !capture_done)) {
             burst_end_message(&burst, end_message, sizeof(end_message));
             end_pending = true;
-            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", drop %" PRIu32 ", err %" PRIu32 ", max send %" PRIu32 " ms, queue peak %u, psram free min %u",
-                     burst.id, burst.sent, burst.count, acked_frames, dropped_frames, send_errors, max_send_ms,
-                     queue_peak, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", drop %" PRIu32 ", capture drop %u, err %" PRIu32 ", max send %" PRIu32 " ms, queue peak %u, psram free min %u",
+                     burst.id, burst.sent, burst.count, acked_frames, dropped_frames, atomic_load(&capture_drops),
+                     send_errors, max_send_ms, queue_peak, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
             max_send_ms = 0;
             queue_peak = 0;
-            queue_head = queue_tail = 0;
+            capture_done = false;
         }
         if (control_open && end_pending) {
             esp_peer_data_frame_t data = {.type = ESP_PEER_DATA_CHANNEL_STRING,
@@ -370,7 +399,10 @@ void webrtc_start(void)
 {
     commands = xQueueCreate(2, sizeof(command_t));
     answer_lock = xSemaphoreCreateMutex();
-    assert(commands && answer_lock);
+    plans = xQueueCreate(1, sizeof(capture_plan_t));
+    captured = xQueueCreate(BURST_MAX_FRAMES + 1, sizeof(queued_frame_t));
+    assert(commands && answer_lock && plans && captured);
+    assert(xTaskCreatePinnedToCore(capture_task, "burst_capture", 3072, NULL, 7, NULL, 0) == pdPASS);
     esp_peer_set_dtls_cipher_pref(ESP_PEER_DTLS_CIPHER_CHACHA);
     assert(xTaskCreatePinnedToCore(peer_task, "webrtc", 16384, NULL, 6, NULL, 1) == pdPASS);
 #if CONFIG_STAMPS3_LOCAL_SIGNALING
