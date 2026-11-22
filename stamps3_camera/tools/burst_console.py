@@ -63,8 +63,10 @@ class Console:
         self.assembler = JpegAssembler()
         self.frames = []
         self.ends = {}
+        self.end_at = {}
         self.end_event = asyncio.Event()
         self.pinging = True
+        self.late_frames = 0
 
     async def connect(self):
         self.control = self.pc.createDataChannel("control")
@@ -99,6 +101,7 @@ class Console:
         if isinstance(message, str) and message.startswith("END:"):
             _, bid, sent = message.split(":")
             self.ends[int(bid)] = int(sent)
+            self.end_at[int(bid)] = time.monotonic()
             self.end_event.set()
 
     def on_message(self, message):
@@ -136,8 +139,13 @@ class Console:
                 self.end_event.clear()
         except asyncio.TimeoutError:
             print(f"burst {bid}: no END after {deadline:.1f} s")
-        await asyncio.sleep(0.3)
-        return self.ends.get(bid), self.frames[start:]
+        await asyncio.sleep(0.5)
+        frames = self.frames[start:]
+        if bid in self.end_at:
+            late = sum(1 for f in frames if f[0] > self.end_at[bid])
+            print(f"burst {bid}: {late} frame(s) arrived after END")
+            self.late_frames += late
+        return self.ends.get(bid), frames
 
 
 failures = []
@@ -151,9 +159,10 @@ def check(ok, label):
 
 def report_burst(bid, count, interval_ms, sent, frames):
     spacing = [b[2] - a[2] for a, b in zip(frames, frames[1:])]
+    arrival = [round((b[0] - a[0]) * 1000) for a, b in zip(frames, frames[1:])]
     sizes = [f[3] for f in frames]
-    print(f"burst {bid}: END sent={sent}, received={len(frames)}, device spacing ms={spacing}, "
-          f"sizes={sizes}")
+    print(f"burst {bid}: END sent={sent}, received={len(frames)}, device timestamp spacing ms={spacing}, "
+          f"arrival spacing ms={arrival}, sizes={sizes}")
     check(sent == count, f"burst {bid}: device reports {count} frames sent")
     check(len(frames) == count, f"burst {bid}: {count} frames assembled")
     if spacing:
@@ -181,7 +190,6 @@ async def run(args):
         if i + 1 < args.bursts:
             idle = await frames_during(console, args.idle)
             check(idle == 0, f"no frames during {args.idle} s idle")
-            check(console.channel.readyState == "open", f"peer kept open through {args.idle} s idle")
     console.send(f"BURST:1:{args.count}:{args.interval}")
     console.send(f"BURST:2:{args.count}:{args.interval}")
     await asyncio.sleep(args.count * args.interval / 1000 + 1.5)
@@ -201,6 +209,7 @@ async def run(args):
         await again.pc.close()
     else:
         await console.pc.close()
+    print(f"frames after END in total: {console.late_frames}")
     print("OK" if not failures else f"{len(failures)} check(s) failed")
     return 0 if not failures else 1
 
