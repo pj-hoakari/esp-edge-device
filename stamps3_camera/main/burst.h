@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BURST_MAX_FRAMES 10
+#define BURST_MAX_FRAMES 50
 #define BURST_MIN_INTERVAL_MS 100
 #define BURST_MAX_INTERVAL_MS 2000
 #define BURST_END_SIZE 64

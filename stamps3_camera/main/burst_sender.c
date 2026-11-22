@@ -44,6 +44,9 @@ static burst_t burst;
 static char end_message[BURST_END_SIZE];
 static bool end_pending;
 static uint32_t acked_frames, dropped_frames, send_errors, max_send_ms;
+typedef struct { uint8_t *data; size_t size; int64_t captured_us; } queued_frame_t;
+static queued_frame_t queue[BURST_MAX_FRAMES];
+static unsigned queue_head, queue_tail, queue_peak;
 static char stun_url[] = CONFIG_WEBCAM_STUN_URL;
 static esp_peer_ice_server_cfg_t ice_server = {.stun_url = stun_url};
 typedef struct { char *sdp; char session_id[64]; } command_t;
@@ -165,6 +168,19 @@ static void clear_answer(void)
     xSemaphoreGive(answer_lock);
 }
 
+static void release_head(void)
+{
+    heap_caps_free(queue[queue_head].data);
+    queue[queue_head].data = NULL;
+    queue_head++;
+}
+
+static void drop_queue(void)
+{
+    while (queue_head < queue_tail) release_head();
+    queue_head = queue_tail = 0;
+}
+
 static void close_peer(void)
 {
     if (peer) { esp_peer_close(peer); peer = NULL; }
@@ -174,13 +190,15 @@ static void close_peer(void)
     control_open = false;
     burst = (burst_t){0};
     end_pending = false;
+    drop_queue();
 }
 
 static void peer_task(void *arg)
 {
-    uint8_t *frame = heap_caps_malloc(JPEG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *scratch = heap_caps_malloc(JPEG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *packet = heap_caps_malloc(JPEG_CHUNK + 20, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    assert(frame && packet);
+    assert(scratch && packet);
+    const uint8_t *frame = NULL;
     size_t size = 0, offset = 0, packet_size = 0;
     camera_frame_info_t info = {0};
     int64_t send_since = 0, opened_at = 0;
@@ -224,21 +242,34 @@ static void peer_task(void *arg)
             close_peer();
             size = 0;
         }
-        if (!channel_open) { size = 0; burst = (burst_t){0}; end_pending = false; }
-        if (!peer_authorization_blocked() && channel_open && !size && burst_slot_due(&burst, now)) {
+        if (!channel_open) { size = 0; burst = (burst_t){0}; end_pending = false; drop_queue(); }
+        if (!peer_authorization_blocked() && channel_open && queue_tail < BURST_MAX_FRAMES &&
+            burst_slot_due(&burst, now)) {
             camera_frame_info_t got = info;
-            size_t n = camera_read_frame(frame, &got);
+            size_t n = camera_read_frame(scratch, &got);
             info = got;
             if (n && now - got.captured_us <= SENDER_FRAME_BUDGET_US) {
                 burst_take_slot(&burst);
-                offset = 0; packet_size = 0; send_since = now;
-                size = n;
-                frame_id++;
+                uint8_t *copy = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (copy) {
+                    memcpy(copy, scratch, n);
+                    queue[queue_tail++] = (queued_frame_t){copy, n, got.captured_us};
+                    if (queue_tail - queue_head > queue_peak) queue_peak = queue_tail - queue_head;
+                } else {
+                    dropped_frames++;
+                }
             }
+        }
+        if (!peer_authorization_blocked() && channel_open && !size && queue_head < queue_tail) {
+            frame = queue[queue_head].data;
+            size = queue[queue_head].size;
+            offset = 0; packet_size = 0; send_since = now;
+            frame_id++;
         }
         if (size && now - send_since > SEND_BUDGET_US) {
             dropped_frames++;
             size = 0;
+            release_head();
         }
         int64_t burst_start_us = esp_timer_get_time();
         for (int chunk = 0; size && !peer_authorization_blocked() && chunk < SENDER_BURST_CHUNKS; chunk++) {
@@ -247,6 +278,7 @@ static void peer_task(void *arg)
             if (now - send_since > SEND_BUDGET_US) {
                 dropped_frames++;
                 size = 0;
+                release_head();
                 break;
             }
             size_t n = size - offset;
@@ -254,7 +286,7 @@ static void peer_task(void *arg)
             if (!packet_size) {
                 memcpy(packet, "JPG1", 4);
                 put32(packet + 4, frame_id); put32(packet + 8, size);
-                put32(packet + 12, offset); put32(packet + 16, (uint32_t)(send_since / 1000));
+                put32(packet + 12, offset); put32(packet + 16, (uint32_t)(queue[queue_head].captured_us / 1000));
                 memcpy(packet + 20, frame + offset, n);
                 packet_size = n + 20;
             }
@@ -269,21 +301,26 @@ static void peer_task(void *arg)
                     uint32_t took = (uint32_t)((esp_timer_get_time() - send_since) / 1000);
                     if (took > max_send_ms) max_send_ms = took;
                     size = 0;
+                    release_head();
                 }
             } else {
                 if (ret != ESP_PEER_ERR_WOULD_BLOCK) {
                     send_errors++;
                     size = 0;
+                    release_head();
                 }
                 break;
             }
         }
-        if (channel_open && burst_complete(&burst, size != 0)) {
+        if (channel_open && burst_complete(&burst, size != 0 || queue_head < queue_tail)) {
             burst_end_message(&burst, end_message, sizeof(end_message));
             end_pending = true;
-            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", drop %" PRIu32 ", err %" PRIu32 ", max send %" PRIu32 " ms",
-                     burst.id, burst.sent, burst.count, acked_frames, dropped_frames, send_errors, max_send_ms);
+            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", drop %" PRIu32 ", err %" PRIu32 ", max send %" PRIu32 " ms, queue peak %u, psram free min %u",
+                     burst.id, burst.sent, burst.count, acked_frames, dropped_frames, send_errors, max_send_ms,
+                     queue_peak, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
             max_send_ms = 0;
+            queue_peak = 0;
+            queue_head = queue_tail = 0;
         }
         if (control_open && end_pending) {
             esp_peer_data_frame_t data = {.type = ESP_PEER_DATA_CHANNEL_STRING,

@@ -21,7 +21,7 @@ def wrap_diff(a, b):
 class JpegAssembler:
     def __init__(self):
         self.frames = {}
-        self.last = None
+        self.done = set()
 
     def push(self, buf):
         if len(buf) <= 20 or len(buf) > JPEG_CHUNK + 20:
@@ -32,7 +32,7 @@ class JpegAssembler:
             return None
         if offset % JPEG_CHUNK or length != min(JPEG_CHUNK, total - offset):
             return None
-        if self.last is not None and wrap_diff(fid, self.last) <= 0:
+        if fid in self.done:
             return None
         frame = self.frames.setdefault(fid, {"total": total, "parts": {}, "ts": ts})
         if frame["total"] != total:
@@ -44,9 +44,7 @@ class JpegAssembler:
         data = b"".join(frame["parts"][k] for k in sorted(frame["parts"]))
         if data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
             return None
-        self.last = fid
-        for key in [k for k in self.frames if wrap_diff(fid, k) >= 0]:
-            del self.frames[key]
+        self.done.add(fid)
         return fid, ts, data
 
 
@@ -145,8 +143,9 @@ class Console:
     async def burst(self, bid, count, interval_ms):
         start = len(self.frames)
         self.ends.pop(bid, None)
-        deadline = count * interval_ms / 1000 + 3
+        deadline = count * interval_ms / 1000 + 3 + count * 0.5
         self.end_event.clear()
+        requested = time.monotonic()
         self.send(f"BURST:{bid}:{count}:{interval_ms}")
         try:
             while bid not in self.ends:
@@ -154,9 +153,11 @@ class Console:
                 self.end_event.clear()
         except asyncio.TimeoutError:
             print(f"burst {bid}: no END after {deadline:.1f} s")
-        await asyncio.sleep(0.5)
-        frames = self.frames[start:]
+        await asyncio.sleep(1.5)
+        frames = sorted(self.frames[start:], key=lambda f: f[1])
         if bid in self.end_at:
+            lag = self.end_at[bid] - requested - (count - 1) * interval_ms / 1000
+            print(f"burst {bid}: END {lag * 1000:.0f} ms after the last capture slot")
             late = sum(1 for f in frames if f[0] > self.end_at[bid])
             print(f"burst {bid}: {late} frame(s) arrived after END")
             self.late_frames += late
@@ -189,6 +190,8 @@ def report_burst(bid, count, interval_ms, end, frames):
         inside = all(wrap_diff(f[1], first) >= 0 and wrap_diff(last, f[1]) >= 0 for f in frames)
         check(inside, f"burst {bid}: received frame ids within the END range")
     if spacing:
+        dev = sorted(abs(d - interval_ms) for d in spacing)
+        print(f"burst {bid}: spacing deviation ms p90={dev[int(len(dev) * 0.9)]} max={dev[-1]}")
         median = statistics.median(spacing)
         check(abs(median - interval_ms) <= 50, f"burst {bid}: median spacing {median} ms near {interval_ms} ms")
 
@@ -215,7 +218,7 @@ async def run(args):
             check(idle == 0, f"no frames during {args.idle} s idle")
     console.send(f"BURST:1:{args.count}:{args.interval}")
     console.send(f"BURST:2:{args.count}:{args.interval}")
-    await asyncio.sleep(args.count * args.interval / 1000 + 1.5)
+    await asyncio.sleep(args.count * args.interval / 1000 + 1.5 + args.count * 0.5)
     check(1 in console.ends and 2 not in console.ends, "a request during a burst is ignored")
 
     if args.silence:

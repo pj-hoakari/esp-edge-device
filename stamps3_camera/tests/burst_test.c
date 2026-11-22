@@ -11,11 +11,11 @@ static void test_parse(void)
     assert(ack.kind == PEER_MSG_ACK && ack.id == 42);
     peer_msg_t burst = parse("BURST:7:5:300");
     assert(burst.kind == PEER_MSG_BURST && burst.id == 7 && burst.count == 5 && burst.interval_ms == 300);
-    assert(parse("BURST:4294967295:10:2000").kind == PEER_MSG_BURST);
+    assert(parse("BURST:4294967295:50:2000").kind == PEER_MSG_BURST);
 
     const char *invalid[] = {
         "", "PINGX", "ACK:", "ACK:1:2", "ACK:-1", "ACK:4294967296",
-        "BURST:1:0:300", "BURST:1:11:300", "BURST:1:5:99", "BURST:1:5:2001",
+        "BURST:1:0:300", "BURST:1:51:300", "BURST:1:5:99", "BURST:1:5:2001",
         "BURST:1:5", "BURST:1:5:300:", "BURST::5:300", "burst:1:5:300",
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
