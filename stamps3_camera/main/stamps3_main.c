@@ -8,6 +8,7 @@
 #include "camera.h"
 #include "cloud_settings.h"
 #include "device_auth.h"
+#include "diag.h"
 #include "network_settings.h"
 #include "nvs_boot.h"
 #include "webrtc.h"
@@ -39,6 +40,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 void app_main(void)
 {
     original_log = esp_log_set_vprintf(gated_log);
+    diag_start();
     ESP_ERROR_CHECK(nvs_boot_init());
     network_settings_load();
     cloud_settings_load();
@@ -65,5 +67,6 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(CONFIG_STAMPS3_WIFI_MAX_TX_POWER));
     webrtc_start();
 }

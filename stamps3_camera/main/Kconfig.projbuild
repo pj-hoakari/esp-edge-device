@@ -17,6 +17,25 @@ config STAMPS3_FRAME_SEND_BUDGET_MS
     int "Drop a burst frame that is not queued in full within this time (ms)"
     range 100 2000
     default 600
+config STAMPS3_WIFI_MAX_TX_POWER
+    int "Maximum Wi-Fi transmit power in 0.25 dBm units"
+    range 8 84
+    default 80
+config STAMPS3_DIAG_HEAP
+    bool "Check heap integrity every 200 ms and dump live allocations on corruption (development only)"
+    default n
+config STAMPS3_DIAG_POWER
+    bool "Sweep a PSRAM test pattern and count supply dips with the brownout comparator instead of resetting (development only)"
+    default n
+config STAMPS3_DIAG_PSRAM_TEST_KB
+    int "Size of the PSRAM test pattern in KB"
+    depends on STAMPS3_DIAG_POWER
+    range 64 4096
+    default 2048
+config STAMPS3_DIAG_TX_LOAD
+    bool "Cycle Wi-Fi off, raw 1 Mbps frames and raw MCS7 frames every 20 s to load the supply without an access point"
+    depends on STAMPS3_DIAG_POWER
+    default n
 config STAMPS3_LOCAL_SIGNALING
     bool "Accept SDP offers on local HTTP /offer instead of cloud signaling (development only)"
     default n
