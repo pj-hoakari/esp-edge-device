@@ -15,6 +15,7 @@
 #include "esp_peer_default.h"
 #include "burst.h"
 #include "camera.h"
+#include "diag.h"
 #include "cloud_signaling.h"
 #include "local_signaling.h"
 #include "network_settings.h"
@@ -23,6 +24,8 @@
 #include "webrtc.h"
 
 #define PEER_SILENCE_US 20000000
+#define MAX_UNACKED_FRAMES 2
+#define UNACKED_TIMEOUT_US 500000
 #define CHANNEL_OPEN_TIMEOUT_US 30000000
 #define SEND_BUDGET_US ((int64_t)CONFIG_STAMPS3_FRAME_SEND_BUDGET_MS * 1000)
 
@@ -38,7 +41,8 @@ static uint16_t stream_id, control_stream_id;
 static atomic_bool channel_open;
 static bool control_open;
 static bool jpeg_channel_created;
-static uint32_t frame_id;
+static uint32_t frame_id, ack_id;
+static int64_t frame_done_us;
 static int64_t last_inbound_us;
 static burst_t burst;
 static char end_message[BURST_END_SIZE];
@@ -126,10 +130,12 @@ static int on_data(esp_peer_data_frame_t *f, void *ctx)
     int64_t now = esp_timer_get_time();
     if (msg.kind == PEER_MSG_ACK) {
         if ((int32_t)(msg.id - frame_id) > 0) return 0;
+        if ((int32_t)(msg.id - ack_id) > 0) ack_id = msg.id;
         acked_frames++;
     } else if (msg.kind == PEER_MSG_BURST) {
         if (from_control && burst_start(&burst, &msg, now)) {
             capture_plan_t plan = {burst, atomic_load(&generation)};
+            diag_note_burst(msg.id);
             xQueueOverwrite(plans, &plan);
             ESP_LOGI(TAG, "burst %" PRIu32 ": %u frames every %u ms", msg.id, msg.count, msg.interval_ms);
         }
@@ -257,6 +263,7 @@ static void peer_task(void *arg)
             memcpy(active_session_id, cmd.session_id, sizeof(active_session_id));
             size = 0; offset = 0; packet_size = 0;
             acked_frames = 0; dropped_frames = 0; send_errors = 0;
+            ack_id = frame_id;
             clear_answer();
             if (!peer_authorization_blocked() && cmd.sdp && open_peer() == 0) {
                 opened_at = esp_timer_get_time();
@@ -286,7 +293,9 @@ static void peer_task(void *arg)
         unsigned waiting = uxQueueMessagesWaiting(captured) + (size != 0);
         if (waiting > queue_peak) queue_peak = waiting;
         queued_frame_t f;
-        while (!peer_authorization_blocked() && channel_open && !size &&
+        bool window_open = (int32_t)(frame_id - ack_id) < MAX_UNACKED_FRAMES ||
+                           now - frame_done_us > UNACKED_TIMEOUT_US;
+        while (!peer_authorization_blocked() && channel_open && !size && window_open &&
                xQueueReceive(captured, &f, 0) == pdTRUE) {
             if (f.generation != atomic_load(&generation)) { heap_caps_free(f.data); continue; }
             if (!f.data) { capture_done = true; burst.slot = burst.count; continue; }
@@ -323,10 +332,12 @@ static void peer_task(void *arg)
                 .stream_id = stream_id, .data = packet, .size = packet_size};
             int ret = esp_peer_send_data(peer, &data);
             if (!ret) {
+                diag_note_sent(data.size);
                 offset += n;
                 packet_size = 0;
                 if (offset == size) {
                     burst_frame_sent(&burst, frame_id);
+                    frame_done_us = esp_timer_get_time();
                     uint32_t took = (uint32_t)((esp_timer_get_time() - send_since) / 1000);
                     if (took > max_send_ms) max_send_ms = took;
                     size = 0;
