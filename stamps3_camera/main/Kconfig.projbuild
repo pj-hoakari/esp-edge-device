@@ -13,10 +13,6 @@ config STAMPS3_JPEG_LIFETIME_MS
     depends on !STAMPS3_JPEG_RELIABLE
     range 0 2000
     default 500
-config STAMPS3_FRAME_SEND_BUDGET_MS
-    int "Drop a burst frame that is not queued in full within this time (ms)"
-    range 100 2000
-    default 600
 config STAMPS3_WIFI_MAX_TX_POWER
     int "Maximum Wi-Fi transmit power in 0.25 dBm units"
     range 8 84

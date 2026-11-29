@@ -27,7 +27,6 @@
 #define MAX_UNACKED_FRAMES 2
 #define UNACKED_TIMEOUT_US 500000
 #define CHANNEL_OPEN_TIMEOUT_US 30000000
-#define SEND_BUDGET_US ((int64_t)CONFIG_STAMPS3_FRAME_SEND_BUDGET_MS * 1000)
 
 static const char *TAG = "burst";
 static esp_peer_handle_t peer;
@@ -47,7 +46,7 @@ static int64_t last_inbound_us;
 static burst_t burst;
 static char end_message[BURST_END_SIZE];
 static bool end_pending;
-static uint32_t acked_frames, dropped_frames, send_errors, max_send_ms;
+static uint32_t acked_frames, send_retries, send_errors, max_send_ms;
 typedef struct { uint8_t *data; size_t size; int64_t captured_us; uint32_t generation; } queued_frame_t;
 typedef struct { burst_t burst; uint32_t generation; } capture_plan_t;
 static QueueHandle_t plans, captured;
@@ -247,7 +246,7 @@ static void peer_task(void *arg)
     uint8_t *packet = heap_caps_malloc(JPEG_CHUNK + 20, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     assert(packet);
     size_t size = 0, offset = 0, packet_size = 0;
-    int64_t send_since = 0, opened_at = 0;
+    int64_t send_since = 0, opened_at = 0, progress_us = 0;
     ESP_ERROR_CHECK(esp_peer_pre_generate_cert());
     for (;;) {
         command_t cmd;
@@ -262,7 +261,7 @@ static void peer_task(void *arg)
             close_peer();
             memcpy(active_session_id, cmd.session_id, sizeof(active_session_id));
             size = 0; offset = 0; packet_size = 0;
-            acked_frames = 0; dropped_frames = 0; send_errors = 0;
+            acked_frames = 0; send_retries = 0; send_errors = 0;
             ack_id = frame_id;
             clear_answer();
             if (!peer_authorization_blocked() && cmd.sdp && open_peer() == 0) {
@@ -301,24 +300,18 @@ static void peer_task(void *arg)
             if (!f.data) { capture_done = true; burst.slot = burst.count; continue; }
             sending = f;
             size = f.size;
-            offset = 0; packet_size = 0; send_since = now;
+            offset = 0; packet_size = 0; send_since = now; progress_us = now;
             frame_id++;
         }
-        if (size && now - send_since > SEND_BUDGET_US) {
-            dropped_frames++;
+        if (size && now - progress_us > PEER_SILENCE_US) {
+            ESP_LOGW(TAG, "frame %" PRIu32 " made no progress for 20 s; closing peer", frame_id);
+            close_peer();
             size = 0;
-            release_head();
         }
         int64_t burst_start_us = esp_timer_get_time();
         for (int chunk = 0; size && !peer_authorization_blocked() && chunk < SENDER_BURST_CHUNKS; chunk++) {
             now = esp_timer_get_time();
             if (now - burst_start_us >= SENDER_BURST_US) break;
-            if (now - send_since > SEND_BUDGET_US) {
-                dropped_frames++;
-                size = 0;
-                release_head();
-                break;
-            }
             size_t n = size - offset;
             if (n > JPEG_CHUNK) n = JPEG_CHUNK;
             if (!packet_size) {
@@ -333,6 +326,7 @@ static void peer_task(void *arg)
             int ret = esp_peer_send_data(peer, &data);
             if (!ret) {
                 diag_note_sent(data.size);
+                progress_us = now;
                 offset += n;
                 packet_size = 0;
                 if (offset == size) {
@@ -344,6 +338,7 @@ static void peer_task(void *arg)
                     release_head();
                 }
             } else {
+                if (ret == ESP_PEER_ERR_NO_MEM) send_retries++;
                 if (ret != ESP_PEER_ERR_WOULD_BLOCK && ret != ESP_PEER_ERR_NO_MEM) {
                     ESP_LOGW(TAG, "frame %" PRIu32 " chunk at %u: send %d", frame_id, (unsigned)offset, ret);
                     send_errors++;
@@ -356,8 +351,8 @@ static void peer_task(void *arg)
         if (channel_open && burst_complete(&burst, size != 0 || !capture_done)) {
             burst_end_message(&burst, end_message, sizeof(end_message));
             end_pending = true;
-            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", drop %" PRIu32 ", capture drop %u, err %" PRIu32 ", max send %" PRIu32 " ms, queue peak %u, psram free min %u",
-                     burst.id, burst.sent, burst.count, acked_frames, dropped_frames, atomic_load(&capture_drops),
+            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", retry %" PRIu32 ", capture drop %u, err %" PRIu32 ", max send %" PRIu32 " ms, queue peak %u, psram free min %u",
+                     burst.id, burst.sent, burst.count, acked_frames, send_retries, atomic_load(&capture_drops),
                      send_errors, max_send_ms, queue_peak, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
             max_send_ms = 0;
             queue_peak = 0;

@@ -140,19 +140,26 @@ class Console:
                 self.send("PING")
             await asyncio.sleep(self.ping_every)
 
+    async def wait_end(self, bid, stall=30):
+        seen, since = len(self.frames), time.monotonic()
+        while bid not in self.ends:
+            try:
+                await asyncio.wait_for(self.end_event.wait(), 1)
+                self.end_event.clear()
+            except asyncio.TimeoutError:
+                if len(self.frames) != seen:
+                    seen, since = len(self.frames), time.monotonic()
+                elif time.monotonic() - since > stall:
+                    print(f"burst {bid}: no END and no frame for {stall} s")
+                    return
+
     async def burst(self, bid, count, interval_ms):
         start = len(self.frames)
         self.ends.pop(bid, None)
-        deadline = count * interval_ms / 1000 + 3 + count * 0.5
         self.end_event.clear()
         requested = time.monotonic()
         self.send(f"BURST:{bid}:{count}:{interval_ms}")
-        try:
-            while bid not in self.ends:
-                await asyncio.wait_for(self.end_event.wait(), deadline)
-                self.end_event.clear()
-        except asyncio.TimeoutError:
-            print(f"burst {bid}: no END after {deadline:.1f} s")
+        await self.wait_end(bid)
         await asyncio.sleep(1.5)
         frames = sorted(self.frames[start:], key=lambda f: f[1])
         if bid in self.end_at:
@@ -218,7 +225,8 @@ async def run(args):
             check(idle == 0, f"no frames during {args.idle} s idle")
     console.send(f"BURST:1:{args.count}:{args.interval}")
     console.send(f"BURST:2:{args.count}:{args.interval}")
-    await asyncio.sleep(args.count * args.interval / 1000 + 1.5 + args.count * 0.5)
+    await console.wait_end(1)
+    await asyncio.sleep(1.5)
     check(1 in console.ends and 2 not in console.ends, "a request during a burst is ignored")
 
     if args.silence:
