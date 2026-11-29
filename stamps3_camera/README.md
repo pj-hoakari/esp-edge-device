@@ -90,6 +90,7 @@ PSRAM の 2MB の領域にパターンを書いては読み直し、合わなか
 ## tolo-web なしでの検証
 
 `sdkconfig.local.defaults` で `CONFIG_STAMPS3_LOCAL_SIGNALING` を有効にしたビルドは、クラウドシグナリングを止め、80 番の `POST /offer` で SDP offer を受けて answer を返す。
+同じサーバーの `GET /diag` は、シリアルの `diag: boot` 行と同じ内容（起動回数、直前のリセット理由、電源投入からのリセットの累計、稼働時間、内部 RAM の空き、ELF の SHA256 の先頭）をテキストで返す。USB を PC につながずに給電だけで試験するとき、リセットの回数をネットワークから読むために使う。
 認可を経ずに LAN から接続できるので、開発時だけ使う。
 Wi-Fi・クラウドの設定と承認は NVS に残り、通常のビルドを書き戻せば元に戻る。
 

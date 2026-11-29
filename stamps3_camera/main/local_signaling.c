@@ -3,6 +3,7 @@
 #include "freertos/task.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "diag.h"
 #include "local_signaling.h"
 #include "webrtc.h"
 
@@ -41,6 +42,15 @@ static esp_err_t post_offer(httpd_req_t *req)
     return err;
 }
 
+static esp_err_t get_diag(httpd_req_t *req)
+{
+    char report[DIAG_REPORT_MAX];
+    diag_report(report, sizeof(report));
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    return httpd_resp_sendstr(req, report);
+}
+
 void local_signaling_start(void)
 {
     httpd_handle_t server = NULL;
@@ -49,5 +59,7 @@ void local_signaling_start(void)
     ESP_ERROR_CHECK(httpd_start(&server, &config));
     const httpd_uri_t offer = {.uri = "/offer", .method = HTTP_POST, .handler = post_offer};
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &offer));
+    const httpd_uri_t diag = {.uri = "/diag", .method = HTTP_GET, .handler = get_diag};
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &diag));
     ESP_LOGW(TAG, "POST an SDP offer to http://<device>/offer");
 }

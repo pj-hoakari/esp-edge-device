@@ -3,9 +3,11 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_app_desc.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -18,7 +20,6 @@
 #endif
 
 #if CONFIG_STAMPS3_DIAG_POWER
-#include <string.h>
 #include "esp_cache.h"
 #include "hal/brownout_hal.h"
 #include "hal/brownout_ll.h"
@@ -176,6 +177,26 @@ static void rail_select(int index)
 }
 #endif
 
+int diag_report(char *out, size_t size)
+{
+    int8_t power = 0;
+    esp_wifi_get_max_tx_power(&power);
+    char elf[10];
+    esp_app_get_elf_sha256(elf, sizeof(elf));
+    int used = snprintf(out, size, "boot %" PRIu32 ", last reset %s; since power-on brownout %" PRIu32 ", panic %" PRIu32
+                        ", watchdog %" PRIu32 ", other %" PRIu32 "; tx power %d.%02d dBm, rssi %" PRId32 ", %" PRIu32
+                        " B/s; up %" PRIu32 " ms, internal free %" PRIu32 " min %" PRIu32 ", elf %s",
+                        rtc.boots, reason_name(reason), rtc.brownout, rtc.panic, rtc.watchdog, rtc.other,
+                        power / 4, power % 4 * 25, rtc.now.rssi, rtc.now.bytes_per_s,
+                        (uint32_t)(esp_timer_get_time() / 1000), rtc.now.internal_free, rtc.now.internal_min, elf);
+    if (reason != ESP_RST_POWERON && used > 0 && (size_t)used < size)
+        used += snprintf(out + used, size - used, "\nbefore reset: up %" PRIu32 " ms, last send %" PRIu32 " ms before, %" PRIu32
+                         " B/s, rssi %" PRId32 ", internal free %" PRIu32 " min %" PRIu32 ", burst %" PRIu32,
+                         before.up_ms, before.up_ms - before.last_send_ms, before.bytes_per_s, before.rssi,
+                         before.internal_free, before.internal_min, before.burst_id);
+    return used;
+}
+
 static void diag_task(void *arg)
 {
     uint32_t window_bytes = atomic_load(&sent_bytes);
@@ -213,17 +234,9 @@ static void diag_task(void *arg)
         rtc.now.internal_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
         rtc.now.burst_id = atomic_load(&burst_id);
         if (now - last_log >= 10000000) {
-            int8_t power = 0;
-            esp_wifi_get_max_tx_power(&power);
-            ESP_LOGI(TAG, "boot %" PRIu32 ", last reset %s; since power-on brownout %" PRIu32 ", panic %" PRIu32
-                     ", watchdog %" PRIu32 ", other %" PRIu32 "; tx power %d.%02d dBm, rssi %" PRId32 ", %" PRIu32 " B/s",
-                     rtc.boots, reason_name(reason), rtc.brownout, rtc.panic, rtc.watchdog, rtc.other,
-                     power / 4, power % 4 * 25, rtc.now.rssi, rtc.now.bytes_per_s);
-            if (reason != ESP_RST_POWERON)
-                ESP_LOGI(TAG, "before reset: up %" PRIu32 " ms, last send %" PRIu32 " ms before, %" PRIu32
-                         " B/s, rssi %" PRId32 ", internal free %" PRIu32 " min %" PRIu32 ", burst %" PRIu32,
-                         before.up_ms, before.up_ms - before.last_send_ms, before.bytes_per_s, before.rssi,
-                         before.internal_free, before.internal_min, before.burst_id);
+            char report[DIAG_REPORT_MAX], *rest = report;
+            diag_report(report, sizeof(report));
+            for (char *line; (line = strsep(&rest, "\n"));) ESP_LOGI(TAG, "%s", line);
 #if CONFIG_STAMPS3_DIAG_POWER
             for (int p = 0; p < PHASES_USED; p++) {
                 char rails[160];
