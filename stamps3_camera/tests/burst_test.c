@@ -42,15 +42,20 @@ static void test_slots_follow_the_requested_spacing(void)
     assert(!b.active && !burst_complete(&b, false));
 }
 
-static void test_a_slot_without_a_frame_is_skipped(void)
+static void test_a_late_frame_fills_its_slot(void)
 {
     burst_t b = {0};
     peer_msg_t req = parse("BURST:2:3:100");
     burst_start(&b, &req, 0);
-    assert(burst_slot_due(&b, 0));
-    assert(burst_slot_due(&b, 150000) && b.slot == 1);
+    assert(burst_slot_due(&b, 0) && !burst_slot_late(&b, 99999));
+    assert(burst_slot_due(&b, 150000) && b.slot == 0 && burst_slot_late(&b, 150000));
     burst_take_slot(&b);
-    assert(!burst_slot_due(&b, 350000) && b.slot == 3);
+    assert(burst_slot_due(&b, 150000) && b.slot == 1 && !burst_slot_late(&b, 150000));
+    burst_take_slot(&b);
+    assert(!burst_slot_due(&b, 199999));
+    assert(burst_slot_due(&b, 350000) && b.slot == 2 && burst_slot_late(&b, 350000));
+    burst_take_slot(&b);
+    assert(!burst_slot_due(&b, 900000) && b.slot == 3);
     assert(burst_complete(&b, false));
 }
 
@@ -91,7 +96,7 @@ int main(void)
 {
     test_parse();
     test_slots_follow_the_requested_spacing();
-    test_a_slot_without_a_frame_is_skipped();
+    test_a_late_frame_fills_its_slot();
     test_a_request_during_a_burst_is_ignored();
     test_end_reports_the_sent_frame_range();
     return 0;

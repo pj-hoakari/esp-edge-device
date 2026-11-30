@@ -46,7 +46,7 @@ static int64_t last_inbound_us;
 static burst_t burst;
 static char end_message[BURST_END_SIZE];
 static bool end_pending;
-static uint32_t acked_frames, send_retries, send_errors, max_send_ms;
+static uint32_t acked_frames, send_retries, send_errors, max_send_ms, late_slots, capture_span_ms;
 typedef struct { uint8_t *data; size_t size; int64_t captured_us; uint32_t generation; } queued_frame_t;
 typedef struct { burst_t burst; uint32_t generation; } capture_plan_t;
 static QueueHandle_t plans, captured;
@@ -205,6 +205,8 @@ static void capture_task(void *arg)
         xQueueReceive(plans, &plan, portMAX_DELAY);
         burst_t *b = &plan.burst;
         camera_frame_info_t info = {0};
+        size_t late = 0;
+        int64_t first_us = 0, last_us = 0;
         while (atomic_load(&generation) == plan.generation && b->slot < b->count) {
             int64_t now = esp_timer_get_time();
             if (!burst_slot_due(b, now)) {
@@ -217,6 +219,9 @@ static void capture_task(void *arg)
                 vTaskDelay(1);
                 continue;
             }
+            last_us = esp_timer_get_time();
+            if (!first_us) first_us = last_us;
+            late += burst_slot_late(b, last_us);
             burst_take_slot(b);
             queued_frame_t f = {heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), n,
                                 info.captured_us, plan.generation};
@@ -224,7 +229,7 @@ static void capture_task(void *arg)
             memcpy(f.data, scratch, n);
             xQueueSend(captured, &f, portMAX_DELAY);
         }
-        queued_frame_t end = {.generation = plan.generation};
+        queued_frame_t end = {.size = late, .captured_us = last_us - first_us, .generation = plan.generation};
         xQueueSend(captured, &end, portMAX_DELAY);
     }
 }
@@ -297,7 +302,13 @@ static void peer_task(void *arg)
         while (!peer_authorization_blocked() && channel_open && !size && window_open &&
                xQueueReceive(captured, &f, 0) == pdTRUE) {
             if (f.generation != atomic_load(&generation)) { heap_caps_free(f.data); continue; }
-            if (!f.data) { capture_done = true; burst.slot = burst.count; continue; }
+            if (!f.data) {
+                capture_done = true;
+                burst.slot = burst.count;
+                late_slots = (uint32_t)f.size;
+                capture_span_ms = (uint32_t)(f.captured_us / 1000);
+                continue;
+            }
             sending = f;
             size = f.size;
             offset = 0; packet_size = 0; send_since = now; progress_us = now;
@@ -351,9 +362,10 @@ static void peer_task(void *arg)
         if (channel_open && burst_complete(&burst, size != 0 || !capture_done)) {
             burst_end_message(&burst, end_message, sizeof(end_message));
             end_pending = true;
-            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", retry %" PRIu32 ", capture drop %u, err %" PRIu32 ", max send %" PRIu32 " ms, queue peak %u, psram free min %u",
+            ESP_LOGI(TAG, "burst %" PRIu32 " done: sent %u/%u, ack %" PRIu32 ", retry %" PRIu32 ", capture drop %u, err %" PRIu32 ", max send %" PRIu32 " ms, queue peak %u, psram free min %u, late %" PRIu32 ", capture span %" PRIu32 " ms",
                      burst.id, burst.sent, burst.count, acked_frames, send_retries, atomic_load(&capture_drops),
-                     send_errors, max_send_ms, queue_peak, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+                     send_errors, max_send_ms, queue_peak, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+                     late_slots, capture_span_ms);
             max_send_ms = 0;
             queue_peak = 0;
             capture_done = false;

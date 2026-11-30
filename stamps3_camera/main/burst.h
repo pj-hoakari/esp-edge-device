@@ -26,7 +26,8 @@ typedef struct {
 } burst_t;
 
 bool burst_start(burst_t *burst, const peer_msg_t *request, int64_t now_us);
-bool burst_slot_due(burst_t *burst, int64_t now_us);
+bool burst_slot_due(const burst_t *burst, int64_t now_us);
+bool burst_slot_late(const burst_t *burst, int64_t now_us);
 void burst_take_slot(burst_t *burst);
 void burst_frame_sent(burst_t *burst, uint32_t frame_id);
 bool burst_complete(burst_t *burst, bool frame_in_flight);

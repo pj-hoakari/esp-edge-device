@@ -60,13 +60,19 @@ bool burst_start(burst_t *burst, const peer_msg_t *request, int64_t now_us)
     return true;
 }
 
-bool burst_slot_due(burst_t *burst, int64_t now_us)
+static int64_t slot_time(const burst_t *burst, unsigned slot)
 {
-    if (!burst->active || now_us < burst->start_us) return false;
-    int64_t current = (now_us - burst->start_us) / ((int64_t)burst->interval_ms * 1000);
-    if (current > (int64_t)burst->count) current = burst->count;
-    if (current > (int64_t)burst->slot) burst->slot = (unsigned)current;
-    return burst->slot < burst->count && current >= (int64_t)burst->slot;
+    return burst->start_us + (int64_t)slot * burst->interval_ms * 1000;
+}
+
+bool burst_slot_due(const burst_t *burst, int64_t now_us)
+{
+    return burst->active && burst->slot < burst->count && now_us >= slot_time(burst, burst->slot);
+}
+
+bool burst_slot_late(const burst_t *burst, int64_t now_us)
+{
+    return burst->active && burst->slot < burst->count && now_us >= slot_time(burst, burst->slot + 1);
 }
 
 void burst_take_slot(burst_t *burst)
