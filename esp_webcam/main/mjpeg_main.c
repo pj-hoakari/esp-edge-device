@@ -112,7 +112,7 @@ static esp_err_t page(httpd_req_t *req)
 
 static esp_err_t diagnostics(httpd_req_t *req)
 {
-    camera_status_t s;
+    uvc_camera_status_t s;
     camera_get_status(&s);
     uint8_t addresses[16];
     int devices = 0;

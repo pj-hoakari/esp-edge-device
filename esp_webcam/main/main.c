@@ -284,7 +284,7 @@ static void peer_task(void *arg)
     assert(frame && packet);
     size_t size = 0, offset = 0, packet_size = 0;
     camera_frame_info_t info = {0};
-    int64_t next_frame = 0, send_since = 0, last_log = 0;
+    int64_t next_frame = 0, send_since = 0, last_log = 0, opened_at = 0;
     uint32_t sampled_sent = 0, sampled_acked = 0;
     ESP_ERROR_CHECK(esp_peer_pre_generate_cert());
     for (;;) {
@@ -320,6 +320,7 @@ static void peer_task(void *arg)
             pending_answer_session[0] = 0; pending_answer_at = 0;
             xSemaphoreGive(answer_lock);
             if (!peer_authorization_blocked() && cmd.sdp && open_peer() == 0) {
+                opened_at = esp_timer_get_time();
                 int ret = esp_peer_new_connection(peer);
                 if (ret == 0) {
                     esp_peer_msg_t msg = {.type = ESP_PEER_MSG_TYPE_SDP,
@@ -348,6 +349,12 @@ static void peer_task(void *arg)
             esp_peer_close(peer);
             peer = NULL;
             channel_open = false;
+            ack_pending = false;
+        }
+        if (peer && !channel_open && opened_at && now - opened_at > 30000000) {
+            ESP_LOGW(TAG, "DataChannel not open 30 s after the offer; closing peer");
+            esp_peer_close(peer);
+            peer = NULL;
             ack_pending = false;
         }
         int cm = atomic_load(&client_motion);

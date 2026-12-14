@@ -5,6 +5,9 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "sdkconfig.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
@@ -13,7 +16,12 @@
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
 
-void network_probes_signaling(void)
+/* The TLS handshake needs more stack than the console task has. Run the
+ * read-only probe on a short-lived task so the console keeps its small
+ * stack for the rest of the session. */
+#define SIGNALING_PROBE_STACK 24576
+
+static void signaling_probe_body(void)
 {
     const char *base = network_settings_active()->signaling_url;
     if (!base[0]) { puts("Signaling check: server is disabled."); return; }
@@ -40,6 +48,35 @@ void network_probes_signaling(void)
     } else printf("Signaling check failed: %s\n", esp_err_to_name(err));
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
+}
+
+typedef struct {
+    SemaphoreHandle_t done;
+} signaling_probe_ctx_t;
+
+static void signaling_probe_task(void *arg)
+{
+    signaling_probe_ctx_t *ctx = arg;
+    signaling_probe_body();
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
+
+void network_probes_signaling(void)
+{
+    signaling_probe_ctx_t ctx = {.done = xSemaphoreCreateBinary()};
+    if (!ctx.done) {
+        puts("Signaling check failed: no probe memory.");
+        return;
+    }
+    if (xTaskCreate(signaling_probe_task, "signaling_probe", SIGNALING_PROBE_STACK,
+                    &ctx, 2, NULL) != pdPASS) {
+        vSemaphoreDelete(ctx.done);
+        puts("Signaling check failed: no probe task memory.");
+        return;
+    }
+    xSemaphoreTake(ctx.done, portMAX_DELAY);
+    vSemaphoreDelete(ctx.done);
 }
 
 void network_probes_stun(void)

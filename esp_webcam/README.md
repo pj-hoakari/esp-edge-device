@@ -188,6 +188,7 @@ python3 esp_webcam/tests/run_host_tests.py
 - カメラの VBUS には 5V 給電が必要。電流制限・逆流保護・突入電流を確認する。
   PC と基板を A-A ケーブルで接続して書き込まない。
 - 同時接続は 1 台。ESP は 1 つの peer しか持たない。
+- offer から 30 秒たっても DataChannel が開いていない peer は閉じる。ICE が成立しない peer を開いたままにすると、Wi-Fi の通信が止まることがあった。
 
 ### 分割送信
 
