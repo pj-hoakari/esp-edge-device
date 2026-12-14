@@ -9,7 +9,7 @@
 #include "esp_app_desc.h"
 #include "esp_private/esp_clk.h"
 #include "mbedtls/ssl.h"
-#include "perf.h"
+#include "webcam_perf.h"
 
 typedef struct {
     uint64_t us, bytes;

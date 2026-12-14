@@ -8,7 +8,7 @@
 #include <string.h>
 #include "platform.h"
 #include "camera.h"
-#include "perf.h"
+#include "webcam_perf.h"
 #include "sender_policy.h"
 #include "peer_authorization.h"
 #include "device_auth.h"

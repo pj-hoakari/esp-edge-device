@@ -182,7 +182,8 @@ int main(void) {
 
 def main():
     project = Path(__file__).resolve().parents[1]
-    source = project / 'main/network_settings.c'
+    shared = project.parent / 'components/esp_webcam_common'
+    source = shared / 'network_settings.c'
     temp_root = (project / '.tools').resolve()
     temp_root.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='webcam-console-', dir=temp_root) as directory:
@@ -200,7 +201,8 @@ def main():
         exe = temp / 'console_test.exe'
         compilation = subprocess.run(['cl', '/nologo', '/std:c11', '/experimental:c11atomics',
                         '/O2', '/I' + str(temp), '/I' + str(project / 'main'),
-                        '/Fe' + str(exe), str(unit), str(project / 'main/network_settings_values.c')],
+                        '/I' + str(shared / 'include'),
+                        '/Fe' + str(exe), str(unit), str(shared / 'network_settings_values.c')],
                        cwd=temp, capture_output=True, text=True)
         if compilation.returncode:
             raise RuntimeError(compilation.stdout + compilation.stderr)

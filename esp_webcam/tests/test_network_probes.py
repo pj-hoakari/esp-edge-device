@@ -120,6 +120,7 @@ int main(void) {
 
 def main():
     project = Path(__file__).resolve().parents[1]
+    shared = project.parent / 'components/esp_webcam_common'
     root = (project / '.tools').resolve()
     root.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='net-probes-', dir=root) as directory:
@@ -131,11 +132,12 @@ def main():
             header.parent.mkdir(parents=True, exist_ok=True)
             header.write_text('#include "mock.h"\n', encoding='utf-8')
         source = temp / 'probes_test.c'
-        source.write_text('#include "mock.h"\n#include "' + (project / 'main/network_probes.c').as_posix() + '"\n' + TEST,
+        source.write_text('#include "mock.h"\n#include "' + (shared / 'network_probes.c').as_posix() + '"\n' + TEST,
                           encoding='utf-8')
         exe = temp / 'probes_test.exe'
         compilation = subprocess.run(['cl', '/nologo', '/std:c11', '/O2', '/D_CRT_SECURE_NO_WARNINGS',
-            '/I' + str(temp), '/I' + str(project / 'main'), '/Fe' + str(exe), str(source)],
+            '/I' + str(temp), '/I' + str(project / 'main'), '/I' + str(shared / 'include'),
+            '/Fe' + str(exe), str(source)],
             cwd=temp, capture_output=True, text=True, timeout=60)
         if compilation.returncode:
             raise RuntimeError(compilation.stdout + compilation.stderr)

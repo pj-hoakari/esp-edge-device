@@ -1,5 +1,3 @@
-rsource "../../esp_webcam/main/Kconfig.projbuild"
-
 menu "StampS3 camera"
 config STAMPS3_JPEG_QUALITY
     int "OV3660 JPEG quality (lower is better and larger)"

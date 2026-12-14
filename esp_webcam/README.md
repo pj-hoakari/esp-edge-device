@@ -6,6 +6,8 @@ USB UVC カメラの MJPEG を ESP32-S3 で受け取り、WebRTC の `jpeg` Data
 
 ## 現在の方式
 
+- 認可・シグナリング・Wi-Fi/EAP・NVS ブート・シリアル設定・JPEG フレーム・
+  性能計測は `../components/esp_webcam_common/` の共通コンポーネントを使う。
 - エントリーポイントは `main/mjpeg_main.c`。WebRTC の送信処理は `main/main.c`。
 - シグナリングは tolo-edge-bridge の Firestore。`viewer-server/` の HTTP 中継は使わない。
 - 認可は Device Authorization Grant。`event_access` を取得し、

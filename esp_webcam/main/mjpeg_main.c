@@ -17,7 +17,7 @@
 #include "usb/usb_host.h"
 #include "camera.h"
 #include "webrtc.h"
-#include "perf.h"
+#include "webcam_perf.h"
 #include "network_settings.h"
 #include "cloud_settings.h"
 #include "device_auth.h"

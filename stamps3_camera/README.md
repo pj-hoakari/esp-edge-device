@@ -3,7 +3,7 @@
 M5StampS3 Bat（M5STACK-S015）に Stamp-AddOn Cam3660（M5STACK-A182、OV3660）を付けた構成で、観測ページの依頼を受けたときだけ 1280×720 の JPEG をバーストで送るファームウェア。
 JPEG は `esp_webcam` と同じ `jpeg` DataChannel（JPG1 形式）で送るが、常時は送らない。
 
-認可、Edge Bridge 経由の Firestore シグナリング、シリアルでのネットワーク・クラウド設定、802.1X/EAP は `../esp_webcam/main/` のソースをそのまま使う。
+認可、Edge Bridge 経由の Firestore シグナリング、シリアルでのネットワーク・クラウド設定、802.1X/EAP は `../components/esp_webcam_common/` の共通コンポーネントを使う。
 送信は `esp_webcam/main/main.c` を使わず、StampS3 固有の `main/burst_sender.c` が受け持つ。
 
 | ファイル | 役割 |

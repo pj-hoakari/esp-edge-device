@@ -1,9 +1,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../main/network_settings.h"
-#include "../main/serial_input.h"
-#include "../main/stun_probe.h"
+#include "network_settings.h"
+#include "serial_input.h"
+#include "stun_probe.h"
 
 static void server(const char *input, const char *expected)
 {

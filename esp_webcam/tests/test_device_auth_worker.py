@@ -7,19 +7,21 @@ import tempfile
 
 def main():
     project = Path(__file__).resolve().parents[1]
+    shared = project.parent / 'components/esp_webcam_common'
     cjson = project / 'managed_components/espressif__cjson/cJSON'
     with tempfile.TemporaryDirectory(prefix='webcam-auth-') as directory:
         for development in (False, True):
             exe = Path(directory) / 'auth-test'
             args = ['cc', '-std=c11', '-Wall', '-Wextra', '-Wno-unused-parameter',
                     '-Wno-unused-variable', '-I' + str(project / 'tests/auth_stubs'),
-                    '-I' + str(project / 'main'), '-I' + str(cjson)]
+                    '-I' + str(project / 'main'), '-I' + str(shared / 'include'),
+                    '-I' + str(cjson)]
             if development:
                 args += ['-DCONFIG_WEBCAM_ALLOW_INSECURE_HTTP=1']
-            args += [str(project / source) for source in (
-                'tests/device_auth_worker_test.c', 'main/device_auth.c',
-                'main/device_auth_values.c', 'main/cloud_settings_values.c',
-                'main/firebase_client.c', 'main/peer_authorization.c')]
+            args += [str(project / source) for source in ('tests/device_auth_worker_test.c',)]
+            args += [str(shared / name) for name in (
+                'device_auth.c', 'device_auth_values.c', 'cloud_settings_values.c',
+                'firebase_client.c', 'peer_authorization.c')]
             args += [str(cjson / 'cJSON.c'), '-lm', '-o', str(exe)]
             subprocess.run(args, check=True, capture_output=True, text=True)
             result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
@@ -72,8 +74,9 @@ int main(void) {
         args = ['cc', '-std=c11', '-Wno-unused-parameter',
                 '-I' + str(project / 'tests/auth_stubs'),
                 '-I' + str(project / 'tests'), '-I' + str(project / 'main'),
+                '-I' + str(shared / 'include'),
                 '-I' + str(cjson), str(unit)]
-        args += [str(project / 'main' / name) for name in
+        args += [str(shared / name) for name in
                  ('device_auth.c', 'device_auth_values.c', 'cloud_settings_values.c',
                   'firebase_client.c', 'peer_authorization.c')]
         args += [str(cjson / 'cJSON.c'), '-lm', '-o', str(exe)]

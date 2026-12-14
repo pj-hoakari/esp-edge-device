@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 
-#include "../main/nvs_boot_values.h"
+#include "nvs_boot_values.h"
 
 int main(void)
 {
