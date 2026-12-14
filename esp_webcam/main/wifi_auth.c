@@ -11,6 +11,12 @@
 #include "nvs.h"
 
 static const char *const credential_names[] = {"ca", "client", "key", "pac"};
+
+static void secure_wipe(void *data, size_t size)
+{
+    volatile unsigned char *p = data;
+    while (size--) *p++ = 0;
+}
 /* Retain immutable boot credentials for SDK APIs that keep pointers. Uploads
  * update NVS only and cannot replace data used by an active authentication. */
 static unsigned char *boot_credentials[WIFI_CRED_COUNT];
@@ -112,6 +118,38 @@ esp_err_t wifi_credential_clear(unsigned type)
     err = nvs_erase_key(handle, credential_names[type]);
     if (err == ESP_OK) err = nvs_commit(handle);
     nvs_close(handle);
+    return err;
+}
+
+esp_err_t wifi_auth_validate_key_password(const char *key_password)
+{
+    size_t size = 0;
+    esp_err_t err = wifi_credential_size(WIFI_CRED_KEY, &size);
+    if (err != ESP_OK) return err;
+    if (!size || size > WIFI_CREDENTIAL_MAX) return ESP_ERR_INVALID_SIZE;
+    unsigned char *data = calloc(1, size);
+    if (!data) return ESP_ERR_NO_MEM;
+    nvs_handle_t handle;
+    err = nvs_open("wifi_certs", NVS_READONLY, &handle);
+    if (err == ESP_OK) {
+        err = nvs_get_blob(handle, credential_names[WIFI_CRED_KEY], data, &size);
+        nvs_close(handle);
+    }
+    if (err == ESP_OK) {
+        if (psa_crypto_init() != PSA_SUCCESS) {
+            err = ESP_FAIL;
+        } else {
+            mbedtls_pk_context key;
+            mbedtls_pk_init(&key);
+            int ret = mbedtls_pk_parse_key(&key, data, size,
+                (const unsigned char *)key_password,
+                key_password ? strlen(key_password) : 0);
+            mbedtls_pk_free(&key);
+            if (ret != 0) err = ESP_ERR_INVALID_ARG;
+        }
+    }
+    secure_wipe(data, size);
+    free(data);
     return err;
 }
 

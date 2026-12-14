@@ -81,9 +81,31 @@ python tools/flash_debugprobe.py --port PORT
 {"type":"config","version":1,"wifi_ssid":"...","wifi_password":"...","signaling_url":"http://host:8787","idp_url":"https://auth.example","firebase_project_id":"...","firebase_api_key":"...","firestore_emulator_host":"","firebase_auth_emulator_host":"","edge_device_id":"0123456789abcdef"}
 ```
 
-成功時は `{"type":"config_result","ok":true}` を返し、約 500ms 後に再起動する。
+v1 は通常の PSK 設定用で、成功時は `{"type":"config_result","ok":true}` を返し、約 500ms 後に再起動する。
 `status`、`device_authorization`、`reboot` も JSON で応答する。
 Wi-Fi パスワードとトークンは JSON にもログにも出さない。
+
+802.1X/EAP は v2 で設定する。v2 は設定を保存するだけで再起動しない。
+証明書・鍵・PAC を先に転送し、`config` v2 の保存前検証を通してから、明示的な `reboot` で反映する。
+
+```json
+{"type":"capabilities"}
+{"type":"credential_begin","kind":"ca","size":1234}
+{"type":"credential_chunk","data":"..."}
+{"type":"credential_end"}
+{"type":"config","version":2,"wifi_ssid":"CorpWiFi","wifi_password":"","eap_method":"peap","identity":"anonymous@example.com","username":"user@example.com","eap_password":"...","key_password":"","enterprise_link":"wpa2","server_trust":"bundle","server_domain":"radius.example.com","check_cert_time":false,"signaling_url":"https://bridge.example","idp_url":"https://auth.example","firebase_project_id":"...","firebase_api_key":"...","firestore_emulator_host":"","firebase_auth_emulator_host":"","edge_device_id":"0123456789abcdef"}
+{"type":"reboot"}
+```
+
+- `capabilities` はそのビルドで使える EAP 方式・リンク・信頼方式と、証明書の上限を返す。
+- `credential_begin` の `kind` は `ca` / `client` / `key` / `pac`。`size` は復号後のバイト数（PEM は終端 NUL を含めない）。
+- `credential_chunk` の `data` は Base64。1 チャンクの復号後は 512 バイトまで。
+- 秘密鍵をアップロードするときは `credential_begin` に `key_password` を含める。空文字列は暗号化されていない鍵を表す。
+- PEM は CA・クライアント証明書・秘密鍵とも 4095 バイトまで。PAC は 512〜4096 バイト。
+- `config` v2 の `server_trust` は `ca` / `bundle` / `none`。`eap_method` は `personal` / `tls` / `peap` / `ttls-eap` / `ttls-mschapv2` / `ttls-mschap` / `ttls-pap` / `ttls-chap` / `fast`。
+- `server_trust=none` は WPA3/Suite-B では使えない。`fast` は `wpa`/`wpa2` と `server_trust=ca` だけを使い、サーバー名は使わない。
+- 証明書の有効期間検証（`check_cert_time`）は端末に RTC がないため、起動直後の EAP では失敗し得る。通常は `false` にする。
+- 古いファームウェアは `capabilities` に `{"type":"error","error":"unknown_command"}` を返す。この場合、Web UI は EAP 設定を拒否し、PSK 設定は従来どおり使える。
 
 ### シリアルコマンド
 
@@ -166,7 +188,7 @@ python3 esp_webcam/tests/run_host_tests.py
 | `test_network_console.py` | 設定コンソール、EAP 入力、ログ切替、NVS 再読込み |
 | `test_network_diagnostics.py` | IP 表示、ping、切断時の扱い |
 | `test_network_probes.py` | `check signaling` / `check stun` の読み取り専用動作 |
-| `test_serial_protocol.py` | JSON Lines の `config` / `status` / `device_authorization` |
+| `test_serial_protocol.py` | JSON Lines の `config` v1/v2 / `capabilities` / 証明書転送 / `status` / `device_authorization` |
 | `test_wifi_auth.py` | 通常版・FAST 版の EAP 割当てと秘密の扱い |
 | `test_credential_upload.py` | 証明書・鍵・PAC の分割転送 |
 | `test_device_auth_worker.py` | Device Authorization のワーカー |
