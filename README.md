@@ -23,6 +23,7 @@ ESP はビューアーを配信しない。観測ページは tolo-web 側を使
 | パス | 内容 |
 | --- | --- |
 | `board/` | KiCad 10 の回路図・基板・専用シンボル |
+| `components/esp_webcam_common/` | `esp_webcam` と `stamps3_camera` が共有するファームウェア部品 |
 | `esp_webcam/` | ESP-IDF v6.1 ファームウェア |
 | `docs/` | 設計・調査・測定の記録 |
 | `viewer-server/` | 旧シグナリングサーバー（未使用） |

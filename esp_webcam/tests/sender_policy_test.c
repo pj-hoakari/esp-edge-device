@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
-#include "../main/sender_policy.h"
-#include "../main/udp_retry.h"
+#include "sender_policy.h"
+#include "udp_retry.h"
 
 static int attempts, pauses, wait_ms, recover_after, failure;
 static int fake_send(void *ctx)

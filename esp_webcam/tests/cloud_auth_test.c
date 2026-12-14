@@ -5,11 +5,11 @@
 #include <time.h>
 
 #include "cJSON.h"
-#include "../main/cloud_auth_logic.h"
-#include "../main/cloud_settings.h"
-#include "../main/cloud_settings_values.h"
-#include "../main/device_auth_values.h"
-#include "../main/firebase_client.h"
+#include "cloud_auth_logic.h"
+#include "cloud_settings.h"
+#include "cloud_settings_values.h"
+#include "device_auth_values.h"
+#include "firebase_client.h"
 
 static const char *const EDGE = "0123456789abcdef";
 

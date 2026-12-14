@@ -39,7 +39,7 @@ ESP32-S3へ書き込み、全3領域のハッシュ照合に成功した。
 古いフレームの送信打ち切りは250msで、遅いリンクでの未完成JPEG蓄積を制限する。
 バーストの4ms判定は各断片の送信開始前に行うため、実行中の送信呼び出しの時間は追加される。
 
-UDP変更は`main/udp_fast.c`によるweakシンボル`udp_socket_sendto`の置換。
+UDP変更は`components/esp_webcam_common/udp_fast.c`によるweakシンボル`udp_socket_sendto`の置換。
 固定したesp_peer 1.5.7のprivateヘッダーと、再試行要求の戻り値`-200`に依存する。
 送信成功を偽装せず、ENOBUFS/ENOMEM/EAGAIN/EWOULDBLOCKのみ再試行し、
 その他の失敗は直ちに返す。UDPソケットのユーザー数・IPv4/IPv6の扱いを維持する。

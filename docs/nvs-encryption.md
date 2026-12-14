@@ -20,7 +20,7 @@ Refresh Token を NVS に保存する。既定ビルドは ESP-IDF の NVS 暗�
 `sdkconfig.defaults` では `CONFIG_PARTITION_TABLE_CUSTOM=y`、
 `CONFIG_NVS_ENCRYPTION=y`、`CONFIG_NVS_SEC_KEY_PROTECT_NONE=y`、
 `CONFIG_WEBCAM_NVS_ENCRYPTION=y` を設定する。鍵の読み書きは
-`main/nvs_boot.c` が `nvs_keys` を直接扱い、`nvs_sec_provider` の既定方式は使わない。
+`components/esp_webcam_common/nvs_boot.c` が `nvs_keys` を直接扱い、`nvs_sec_provider` の既定方式は使わない。
 
 ## 起動時の処理
 
@@ -92,8 +92,8 @@ eFuse はやり直せない。既存の平文 NVS 端末をセキュアビルド
 
 ```sh
 mkdir -p esp_webcam/build
-cc -std=c11 -Wall -Wextra -Werror -I esp_webcam/main \
-  esp_webcam/tests/nvs_boot_test.c esp_webcam/main/nvs_boot_values.c \
+cc -std=c11 -Wall -Wextra -Werror -I components/esp_webcam_common/include \
+  esp_webcam/tests/nvs_boot_test.c components/esp_webcam_common/nvs_boot_values.c \
   -o esp_webcam/build/nvs_boot_test
 esp_webcam/build/nvs_boot_test
 ```

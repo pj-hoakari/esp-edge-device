@@ -6,7 +6,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "../main/cloud_signaling.c"
+#include "../../components/esp_webcam_common/cloud_signaling.c"
 
 #define EVENT_ACCESS_SECRET "event-access-secret-8c1d"
 #define CUSTOM_TOKEN_SECRET "custom-token-secret-3b2e"

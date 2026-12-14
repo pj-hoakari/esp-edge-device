@@ -22,9 +22,12 @@ KiCad の基板設計と ESP-IDF ファームウェアを同じリポジトリ�
 - `docs/` — 設計判断・調査・実機検証の記録。一覧は `docs/README.md`。
 - `viewer-server/` — 旧 HTTP シグナリング方式。現在は未使用。変更対象にしない。
 - `esp_webcam/vendor/` — esp-usb と esp-webrtc-solution の submodule。直接編集しない。
+- `components/esp_webcam_common/` — `esp_webcam` と `stamps3_camera` が共有する
+  認可・Firestore シグナリング・Wi-Fi/EAP・NVS ブート・シリアル設定・
+  JPEG フレーム・性能計測。両プロジェクトの `EXTRA_COMPONENT_DIRS` から読む。
 - `stamps3_camera/` — M5StampS3 Bat と OV3660（A182）の版。認可・設定は
-  `esp_webcam/main/` のソースを共有し、カメラ、起動処理、依頼に応じたバースト送信を
-  持つ。手順と DataChannel の契約は `stamps3_camera/README.md`。
+  `components/esp_webcam_common/` を共有し、カメラ、起動処理、依頼に応じた
+  バースト送信を持つ。手順と DataChannel の契約は `stamps3_camera/README.md`。
 
 現行の前提:
 
@@ -138,6 +141,8 @@ kicad-cli pcb drc --schematic-parity --exit-code-violations \
 ### ファームウェア
 
 - ESP-IDF v6.1 と submodule の固定コミットを維持する。`vendor/` は変更しない。
+- 両方のファームウェアで使うコードは `components/esp_webcam_common/` に置く。
+  `esp_webcam/main/` と `stamps3_camera/main/` は起動・カメラ・送信の差分だけを持つ。
 - `sdkconfig`、`sdkconfig.fast`、`build/`、`build-fast/`、`managed_components/`、
   `certs/`、`.tools/` はコミットしない。
 - HD 1280×720 と 6fps 以上を維持する。速度の判断は `/rtc-status` の実測

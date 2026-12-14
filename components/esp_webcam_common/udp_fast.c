@@ -7,7 +7,7 @@
 #include "peer_utils.h"
 #include "udp_retry.h"
 #include "esp_timer.h"
-#include "perf.h"
+#include "webcam_perf.h"
 #include "webrtc.h"
 
 int __real_udp_socket_recvfrom_nowait(udp_socket_t *, esp_peer_addr_t *, uint8_t *, int, bool);

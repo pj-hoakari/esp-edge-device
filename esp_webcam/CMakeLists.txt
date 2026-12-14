@@ -5,6 +5,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 set(EXTRA_COMPONENT_DIRS
+    "${CMAKE_CURRENT_LIST_DIR}/../components"
     "${CMAKE_CURRENT_LIST_DIR}/vendor/esp-webrtc-solution/components/esp_peer"
     "${CMAKE_CURRENT_LIST_DIR}/vendor/esp-usb/host/class/uvc/usb_host_uvc"
     "${CMAKE_CURRENT_LIST_DIR}/vendor/esp-usb/host/usb")

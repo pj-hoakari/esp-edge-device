@@ -402,6 +402,7 @@ int main(void) {
 
 def run(development):
     project = Path(__file__).resolve().parents[1]
+    shared = project.parent / 'components/esp_webcam_common'
     temp_root = (project / '.tools').resolve()
     temp_root.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='webcam-serial-', dir=temp_root) as directory:
@@ -420,16 +421,16 @@ def run(development):
             test = test.replace('http://10.1.2.3:8787', 'https://10.1.2.3:8787')
             test = test.replace(r'\"signaling_url\":\"10.1.2.3:8787\"',
                                 r'\"signaling_url\":\"https://10.1.2.3:8787\"')
-        unit.write_text('#include "mock.h"\n#include "' + (project / 'main/network_settings.c').as_posix() +
+        unit.write_text('#include "mock.h"\n#include "' + (shared / 'network_settings.c').as_posix() +
                         '"\n' + test, encoding='utf-8')
         exe = temp / 'serial_test'
         cjson = project / 'managed_components/espressif__cjson/cJSON'
         compilation = subprocess.run(
             ['cc', *(['-DCONFIG_WEBCAM_ALLOW_INSECURE_HTTP=1'] if development else []), '-std=c11', '-Wall', '-Wextra', '-O1', '-I' + str(temp),
-             '-I' + str(project / 'main'), '-I' + str(cjson),
+             '-I' + str(project / 'main'), '-I' + str(shared / 'include'), '-I' + str(cjson),
              '-o', str(exe), str(unit),
-             str(project / 'main/network_settings_values.c'),
-             str(project / 'main/cloud_settings_values.c'),
+             str(shared / 'network_settings_values.c'),
+             str(shared / 'cloud_settings_values.c'),
              str(cjson / 'cJSON.c'), '-lm'],
             cwd=temp, capture_output=True, text=True)
         if compilation.returncode:
