@@ -63,6 +63,16 @@ static const char *TAG = "network_config";
 static network_settings_t active, saved;
 static serial_input_t input;
 static atomic_bool uart_logs = true;
+typedef struct {
+    unsigned char *data;
+    size_t size;
+    size_t expected;
+    unsigned type;
+    bool active;
+    bool key_password_set;
+    char key_password[sizeof(((network_settings_t *)0)->key_password)];
+} credential_upload_t;
+static credential_upload_t credential_upload;
 /* Exact original NVS layout. Never reinterpret a v1 blob as v2. */
 typedef struct {
     uint32_t version;
@@ -446,6 +456,82 @@ static void json_config_result(bool ok, const char *error)
     json_print(root);
 }
 
+static void json_credential_result(bool ok, const char *error)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "type", "credential_result");
+    cJSON_AddBoolToObject(root, "ok", ok);
+    if (!ok && error) cJSON_AddStringToObject(root, "error", error);
+    json_print(root);
+}
+
+static bool json_bool_field(const cJSON *root, const char *name, bool *out)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
+    if (!cJSON_IsBool(item)) return false;
+    *out = cJSON_IsTrue(item);
+    return true;
+}
+
+static int eap_method_index(const char *name)
+{
+    for (unsigned method = 0; method < NETWORK_EAP_COUNT; method++)
+        if (!strcmp(name, network_eap_name(method))) return (int)method;
+    return -1;
+}
+
+static int enterprise_link_index(const char *name)
+{
+    static const char *const names[] = {"wpa", "wpa2", "wpa3", "suiteb"};
+    for (unsigned link = 0; link <= NETWORK_LINK_SUITEB; link++)
+        if (!strcmp(name, names[link])) return (int)link;
+    return -1;
+}
+
+static int server_trust_index(const char *name)
+{
+    static const char *const names[] = {"ca", "bundle", "none"};
+    for (unsigned trust = 0; trust <= NETWORK_TRUST_NONE; trust++)
+        if (!strcmp(name, names[trust])) return (int)trust;
+    return -1;
+}
+
+static int credential_kind_index(const char *name)
+{
+    for (unsigned kind = 0; kind < WIFI_CRED_COUNT; kind++)
+        if (!strcmp(name, wifi_credential_name(kind))) return (int)kind;
+    return -1;
+}
+
+static bool credential_present(unsigned kind)
+{
+    size_t size = 0;
+    return wifi_credential_size(kind, &size) == ESP_OK && size > 0;
+}
+
+static void credential_upload_reset(bool wipe_buffer)
+{
+    if (credential_upload.data) {
+        if (wipe_buffer) wipe(credential_upload.data, WIFI_CREDENTIAL_MAX + 1);
+        free(credential_upload.data);
+        credential_upload.data = NULL;
+    }
+    credential_upload.size = 0;
+    credential_upload.expected = 0;
+    credential_upload.type = 0;
+    credential_upload.active = false;
+    credential_upload.key_password_set = false;
+    wipe(credential_upload.key_password, sizeof(credential_upload.key_password));
+}
+
+static const char *credential_save_error(esp_err_t err)
+{
+    if (err == ESP_ERR_INVALID_ARG) return "invalid_credential";
+    if (err == ESP_ERR_INVALID_SIZE) return "pac_too_small";
+    return "save_failed";
+}
+
 static void reboot_after_config(void)
 {
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -454,14 +540,8 @@ static void reboot_after_config(void)
     esp_restart();
 }
 
-static void json_config(const cJSON *root)
+static void json_config_v1(const cJSON *root)
 {
-    const cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
-    if (!cJSON_IsNumber(version) || version->valueint != 1) {
-        json_config_result(false, "unsupported_version");
-        return;
-    }
-
     char ssid[sizeof(((network_settings_t *)0)->ssid)];
     char password[sizeof(((network_settings_t *)0)->password)];
     char signaling[NETWORK_SIGNALING_SIZE];
@@ -547,6 +627,339 @@ static void json_config(const cJSON *root)
     if (ok) reboot_after_config();
 }
 
+static void json_capabilities(void)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "type", "capabilities");
+    cJSON *methods = cJSON_AddArrayToObject(root, "eap_methods");
+    for (unsigned method = 1; method < NETWORK_EAP_COUNT; method++)
+        if (wifi_auth_method_available(method))
+            cJSON_AddItemToArray(methods, cJSON_CreateString(network_eap_name(method)));
+    static const char *const link_names[] = {"wpa", "wpa2", "wpa3", "suiteb"};
+    cJSON *links = cJSON_AddArrayToObject(root, "links");
+    for (unsigned link = 0; link <= NETWORK_LINK_SUITEB; link++)
+        if (wifi_auth_link_available(link))
+            cJSON_AddItemToArray(links, cJSON_CreateString(link_names[link]));
+    cJSON *trusts = cJSON_AddArrayToObject(root, "trusts");
+    cJSON_AddItemToArray(trusts, cJSON_CreateString("ca"));
+#ifdef CONFIG_ESP_WIFI_MBEDTLS_TLS_CLIENT
+    cJSON_AddItemToArray(trusts, cJSON_CreateString("bundle"));
+    cJSON_AddBoolToObject(root, "server_name", true);
+#else
+    cJSON_AddBoolToObject(root, "server_name", false);
+#endif
+    cJSON_AddItemToArray(trusts, cJSON_CreateString("none"));
+    cJSON_AddNumberToObject(root, "credential_pem_max", WIFI_CREDENTIAL_MAX - 1);
+    cJSON_AddNumberToObject(root, "credential_pac_min", 512);
+    cJSON_AddNumberToObject(root, "credential_pac_max", WIFI_CREDENTIAL_MAX);
+    cJSON_AddNumberToObject(root, "credential_chunk_max", 512);
+    json_print(root);
+}
+
+static void json_config_v2(const cJSON *root)
+{
+    struct {
+        char ssid[sizeof(((network_settings_t *)0)->ssid)];
+        char password[sizeof(((network_settings_t *)0)->password)];
+        char eap_method[16];
+        char identity[sizeof(((network_settings_t *)0)->identity)];
+        char username[sizeof(((network_settings_t *)0)->username)];
+        char eap_password[sizeof(((network_settings_t *)0)->eap_password)];
+        char key_password[sizeof(((network_settings_t *)0)->key_password)];
+        char enterprise_link[16];
+        char server_trust[16];
+        char server_domain[sizeof(((network_settings_t *)0)->server_domain)];
+        char signaling[NETWORK_SIGNALING_SIZE];
+        char idp[CLOUD_IDP_URL_SIZE];
+        char project[CLOUD_PROJECT_SIZE];
+        char key[CLOUD_API_KEY_SIZE];
+        char firestore[CLOUD_HOST_SIZE];
+        char auth[CLOUD_HOST_SIZE];
+        char edge[CLOUD_EDGE_ID_SIZE];
+        bool check_cert_time;
+    } f = {0};
+    bool fields = json_field(root, "wifi_ssid", f.ssid, sizeof(f.ssid)) &&
+        json_field(root, "wifi_password", f.password, sizeof(f.password)) &&
+        json_field(root, "eap_method", f.eap_method, sizeof(f.eap_method)) &&
+        json_field(root, "identity", f.identity, sizeof(f.identity)) &&
+        json_field(root, "username", f.username, sizeof(f.username)) &&
+        json_field(root, "eap_password", f.eap_password, sizeof(f.eap_password)) &&
+        json_field(root, "key_password", f.key_password, sizeof(f.key_password)) &&
+        json_field(root, "enterprise_link", f.enterprise_link, sizeof(f.enterprise_link)) &&
+        json_field(root, "server_trust", f.server_trust, sizeof(f.server_trust)) &&
+        json_field(root, "server_domain", f.server_domain, sizeof(f.server_domain)) &&
+        json_field(root, "signaling_url", f.signaling, sizeof(f.signaling)) &&
+        json_field(root, "idp_url", f.idp, sizeof(f.idp)) &&
+        json_field(root, "firebase_project_id", f.project, sizeof(f.project)) &&
+        json_field(root, "firebase_api_key", f.key, sizeof(f.key)) &&
+        json_field(root, "firestore_emulator_host", f.firestore, sizeof(f.firestore)) &&
+        json_field(root, "firebase_auth_emulator_host", f.auth, sizeof(f.auth)) &&
+        json_field(root, "edge_device_id", f.edge, sizeof(f.edge)) &&
+        json_bool_field(root, "check_cert_time", &f.check_cert_time);
+    if (!fields) {
+        wipe(&f, sizeof(f));
+        json_config_result(false, "missing_or_invalid_field");
+        return;
+    }
+
+    int method = eap_method_index(f.eap_method);
+    int link = enterprise_link_index(f.enterprise_link);
+    int trust = server_trust_index(f.server_trust);
+    if (method < 0 || link < 0 || trust < 0) {
+        wipe(&f, sizeof(f));
+        json_config_result(false, "invalid_eap");
+        return;
+    }
+
+    network_settings_t net = {
+        .version = NETWORK_SETTINGS_VERSION,
+        .eap_method = (unsigned)method,
+        .enterprise_link = (unsigned)link,
+        .server_trust = (unsigned)trust,
+        .check_cert_time = f.check_cert_time ? 1 : 0,
+    };
+    snprintf(net.ssid, sizeof(net.ssid), "%s", f.ssid);
+    if (net.eap_method == NETWORK_EAP_NONE) {
+        snprintf(net.password, sizeof(net.password), "%s", f.password);
+    } else {
+        snprintf(net.identity, sizeof(net.identity), "%s", f.identity);
+        snprintf(net.username, sizeof(net.username), "%s", f.username);
+        snprintf(net.eap_password, sizeof(net.eap_password), "%s", f.eap_password);
+        snprintf(net.key_password, sizeof(net.key_password), "%s", f.key_password);
+        snprintf(net.server_domain, sizeof(net.server_domain), "%s", f.server_domain);
+        if (!net.identity[0] && net.username[0])
+            snprintf(net.identity, sizeof(net.identity), "%s", net.username);
+    }
+
+    if (!network_eap_valid(&net)) {
+        wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+        json_config_result(false, "invalid_eap");
+        return;
+    }
+    if (!wifi_auth_method_available(net.eap_method)) {
+        wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+        json_config_result(false, "unsupported_eap_method");
+        return;
+    }
+    if (!wifi_auth_link_available(net.enterprise_link)) {
+        wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+        json_config_result(false, "unsupported_enterprise_link");
+        return;
+    }
+#ifndef CONFIG_ESP_WIFI_MBEDTLS_TLS_CLIENT
+    if (net.server_trust == NETWORK_TRUST_BUNDLE) {
+        wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+        json_config_result(false, "unsupported_trust");
+        return;
+    }
+    if (net.server_domain[0]) {
+        wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+        json_config_result(false, "unsupported_server_name");
+        return;
+    }
+#endif
+    if (net.eap_method != NETWORK_EAP_NONE) {
+        if (net.server_trust == NETWORK_TRUST_CA &&
+            net.eap_method != NETWORK_EAP_FAST && !credential_present(WIFI_CRED_CA)) {
+            wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+            json_config_result(false, "missing_credential");
+            return;
+        }
+        if (net.eap_method == NETWORK_EAP_TLS) {
+            if (!credential_present(WIFI_CRED_CLIENT) || !credential_present(WIFI_CRED_KEY)) {
+                wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+                json_config_result(false, "missing_credential");
+                return;
+            }
+            if (wifi_auth_validate_key_password(net.key_password) != ESP_OK) {
+                wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+                json_config_result(false, "invalid_key_password");
+                return;
+            }
+        }
+        if (net.eap_method == NETWORK_EAP_FAST && !credential_present(WIFI_CRED_PAC)) {
+            wipe(&net, sizeof(net)); wipe(&f, sizeof(f));
+            json_config_result(false, "missing_credential");
+            return;
+        }
+    }
+
+    bool signaling_ok = f.signaling[0] &&
+        network_signaling_normalize(f.signaling, net.signaling_url, sizeof(net.signaling_url));
+    cloud_settings_t cloud = *cloud_settings_active();
+    cloud.version = CLOUD_SETTINGS_VERSION;
+    snprintf(cloud.edge_device_id, sizeof(cloud.edge_device_id), "%s", f.edge);
+    snprintf(cloud.firebase_project_id, sizeof(cloud.firebase_project_id), "%s", f.project);
+    snprintf(cloud.firebase_api_key, sizeof(cloud.firebase_api_key), "%s", f.key);
+    snprintf(cloud.firestore_emulator_host, sizeof(cloud.firestore_emulator_host), "%s", f.firestore);
+    snprintf(cloud.auth_emulator_host, sizeof(cloud.auth_emulator_host), "%s", f.auth);
+    snprintf(cloud.idp_url, sizeof(cloud.idp_url), "%s", f.idp);
+    bool cloud_ok = f.idp[0] && cloud_idp_url_valid(f.idp) && cloud_settings_valid(&cloud);
+
+    network_settings_t previous_net = *network_settings_saved();
+    if (!signaling_ok) {
+        json_config_result(false, "invalid_signaling_url");
+    } else if (!cloud_ok) {
+        json_config_result(false, "invalid_cloud_settings");
+    } else if (!network_settings_save(&net)) {
+        json_config_result(false, "save_failed");
+    } else if (!cloud_settings_save_config(&cloud)) {
+        network_settings_save(&previous_net);
+        json_config_result(false, "save_failed");
+    } else {
+        json_config_result(true, NULL);
+    }
+
+    wipe(&net, sizeof(net));
+    wipe(&cloud, sizeof(cloud));
+    wipe(&f, sizeof(f));
+}
+
+static void json_config(const cJSON *root)
+{
+    const cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
+    if (!cJSON_IsNumber(version)) {
+        json_config_result(false, "unsupported_version");
+        return;
+    }
+    if (version->valueint == 1) json_config_v1(root);
+    else if (version->valueint == 2) json_config_v2(root);
+    else json_config_result(false, "unsupported_version");
+}
+
+static void json_credential_begin(const cJSON *root)
+{
+    const cJSON *kind = cJSON_GetObjectItemCaseSensitive(root, "kind");
+    if (!cJSON_IsString(kind) || !kind->valuestring) {
+        json_credential_result(false, "invalid_kind");
+        return;
+    }
+    int type = credential_kind_index(kind->valuestring);
+    if (type < 0) {
+        json_credential_result(false, "invalid_kind");
+        return;
+    }
+    const cJSON *size = cJSON_GetObjectItemCaseSensitive(root, "size");
+    if (!cJSON_IsNumber(size) || size->valuedouble < 1 ||
+        size->valuedouble > WIFI_CREDENTIAL_MAX ||
+        size->valuedouble != (double)(size_t)size->valuedouble) {
+        json_credential_result(false, "invalid_credential");
+        return;
+    }
+    size_t expected = (size_t)size->valuedouble;
+    if (type == WIFI_CRED_PAC) {
+        if (expected < 512) {
+            json_credential_result(false, "pac_too_small");
+            return;
+        }
+    } else if (expected > WIFI_CREDENTIAL_MAX - 1) {
+        json_credential_result(false, "too_large");
+        return;
+    }
+    credential_upload_reset(true);
+    unsigned char *data = calloc(1, WIFI_CREDENTIAL_MAX + 1);
+    if (!data) {
+        json_credential_result(false, "save_failed");
+        return;
+    }
+    credential_upload.data = data;
+    credential_upload.expected = expected;
+    credential_upload.type = (unsigned)type;
+    credential_upload.active = true;
+    if (type == WIFI_CRED_KEY) {
+        const cJSON *password = cJSON_GetObjectItemCaseSensitive(root, "key_password");
+        if (password) {
+            if (!cJSON_IsString(password) || !password->valuestring ||
+                strlen(password->valuestring) >= sizeof(credential_upload.key_password)) {
+                credential_upload_reset(true);
+                json_credential_result(false, "invalid_credential");
+                return;
+            }
+            snprintf(credential_upload.key_password,
+                sizeof(credential_upload.key_password), "%s", password->valuestring);
+            credential_upload.key_password_set = true;
+        }
+    }
+    json_credential_result(true, NULL);
+}
+
+static void json_credential_chunk(const cJSON *root)
+{
+    if (!credential_upload.active) {
+        json_credential_result(false, "no_upload");
+        return;
+    }
+    const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+    if (!cJSON_IsString(data) || !data->valuestring) {
+        json_credential_result(false, "invalid_base64");
+        return;
+    }
+    unsigned char decoded[512];
+    size_t decoded_size = 0;
+    int ret = mbedtls_base64_decode(decoded, sizeof(decoded), &decoded_size,
+        (const unsigned char *)data->valuestring, strlen(data->valuestring));
+    if (ret != 0 || decoded_size == 0) {
+        wipe(decoded, sizeof(decoded));
+        json_credential_result(false, "invalid_base64");
+        return;
+    }
+    if (decoded_size > credential_upload.expected - credential_upload.size) {
+        wipe(decoded, sizeof(decoded));
+        json_credential_result(false, "too_large");
+        return;
+    }
+    memcpy(credential_upload.data + credential_upload.size, decoded, decoded_size);
+    credential_upload.size += decoded_size;
+    wipe(decoded, sizeof(decoded));
+    json_credential_result(true, NULL);
+}
+
+static void json_credential_end(void)
+{
+    if (!credential_upload.active) {
+        json_credential_result(false, "no_upload");
+        return;
+    }
+    if (credential_upload.size != credential_upload.expected) {
+        credential_upload_reset(true);
+        json_credential_result(false, "wrong_size");
+        return;
+    }
+    if (credential_upload.type != WIFI_CRED_PAC) {
+        if (credential_upload.size && credential_upload.data[credential_upload.size - 1] == 0) {
+            /* Already NUL-terminated. */
+        } else if (credential_upload.size < WIFI_CREDENTIAL_MAX) {
+            credential_upload.data[credential_upload.size++] = 0;
+        } else {
+            credential_upload_reset(true);
+            json_credential_result(false, "too_large");
+            return;
+        }
+    }
+    const char *password = NULL;
+    if (credential_upload.type == WIFI_CRED_KEY) {
+        password = credential_upload.key_password_set
+            ? credential_upload.key_password : saved.key_password;
+    }
+    esp_err_t err = wifi_credential_save(credential_upload.type,
+        credential_upload.data, credential_upload.size, password);
+    if (err == ESP_OK) {
+        credential_upload_reset(true);
+        json_credential_result(true, NULL);
+    } else {
+        const char *error = credential_save_error(err);
+        credential_upload_reset(true);
+        json_credential_result(false, error);
+    }
+}
+
+static void json_credential_abort(void)
+{
+    credential_upload_reset(true);
+    json_credential_result(true, NULL);
+}
+
 static void json_status(void)
 {
     const cloud_settings_t *cloud = cloud_settings_active();
@@ -574,11 +987,22 @@ static void handle_json_command(const char *line)
     }
     if (!strcmp(type->valuestring, "config")) {
         json_config(root);
+    } else if (!strcmp(type->valuestring, "capabilities")) {
+        json_capabilities();
+    } else if (!strcmp(type->valuestring, "credential_begin")) {
+        json_credential_begin(root);
+    } else if (!strcmp(type->valuestring, "credential_chunk")) {
+        json_credential_chunk(root);
+    } else if (!strcmp(type->valuestring, "credential_end")) {
+        json_credential_end();
+    } else if (!strcmp(type->valuestring, "credential_abort")) {
+        json_credential_abort();
     } else if (!strcmp(type->valuestring, "status")) {
         json_status();
     } else if (!strcmp(type->valuestring, "device_authorization")) {
         if (!device_auth_request_start()) json_error("authorization_queue_full_or_unavailable");
     } else if (!strcmp(type->valuestring, "reboot")) {
+        credential_upload_reset(true);
         cJSON *reply = cJSON_CreateObject();
         cJSON_AddStringToObject(reply, "type", "reboot");
         cJSON_AddBoolToObject(reply, "ok", true);
@@ -649,11 +1073,11 @@ static void show_settings(const char *label, const network_settings_t *s)
 
 static void console_task(void *arg)
 {
-    puts("\nNetwork setup ready. Commands: help, show, ping [IPv4], check signaling/stun, wifi, eap, protocols, credentials, clock, signaling, cloud, token, reboot, logs on/off. JSON Lines: config/status/device_authorization/reboot.");
+    puts("\nNetwork setup ready. Commands: help, show, ping [IPv4], check signaling/stun, wifi, eap, protocols, credentials, clock, signaling, cloud, token, reboot, logs on/off. JSON Lines: config/status/capabilities/credential_begin/credential_chunk/credential_end/credential_abort/device_authorization/reboot.");
     puts("UART logs paused. Disable terminal local echo. Password is masked.");
     puts("Use logs on to monitor; press Enter to pause logs and return to setup.");
     for (;;) {
-        char command[2048];
+        char command[4096];
         if (!read_command_line("\nesp> ", command, sizeof(command))) continue;
         if (command[0] == '{') { handle_json_command(command); wipe(command, sizeof(command)); continue; }
         if (!strcmp(command, "wifi")) configure_wifi();
@@ -711,6 +1135,6 @@ void network_settings_console_start(void)
 {
     console_driver_install();
     atomic_store(&uart_logs, false);
-    if (xTaskCreate(console_task, "net_console", 12288, NULL, 2, NULL) != pdPASS)
+    if (xTaskCreate(console_task, "net_console", 16384, NULL, 2, NULL) != pdPASS)
         ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
 }

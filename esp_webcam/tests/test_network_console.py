@@ -88,6 +88,7 @@ esp_err_t wifi_credential_clear(unsigned m) { return ESP_OK; }
 esp_err_t wifi_credential_save(unsigned m, const unsigned char *data, size_t size, const char *password) {
     assert(m == WIFI_CRED_KEY && size == 5 && !memcmp(data, "test", 5)); credential_saves++; return ESP_OK;
 }
+esp_err_t wifi_auth_validate_key_password(const char *password) { return ESP_OK; }
 esp_err_t wifi_auth_set_time(int64_t now) { return now >= 1577836800LL && now <= 4102444800LL ? ESP_OK : ESP_ERR_INVALID_ARG; }
 /* Minimal adapter for the single known upload fixture. SDK crypto execution
  * is outside this console-adapter test; this checks transaction handling. */

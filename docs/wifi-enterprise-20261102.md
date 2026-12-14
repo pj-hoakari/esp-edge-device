@@ -71,6 +71,31 @@ EAPパスワードにはPSKの8文字以上という制約を適用しない。�
 その起動中のEAP再試行から使用する。時計を合わせる前は有効期間検証で失敗し得る。
 `off`でもCAチェーン・設定したサーバー名の検証は継続し、期限の検査だけを省略する。
 
+## Web UI / Web Serial からの設定
+
+管理 UI（tolo-web）の ESP32 カメラ初期設定から、UART の対話コンソールを使わずに
+802.1X/EAP を設定できる。Web Serial の JSON Lines v2 を使い、次の順で書き込む。
+
+1. `capabilities` で、そのビルドの EAP 方式・Enterprise リンク・信頼方式・証明書サイズ上限を確認する
+2. 必要な CA・クライアント証明書・秘密鍵・PAC を `credential_begin` / `credential_chunk` / `credential_end` で転送する
+3. `config` version 2 を送り、端末側で EAP プロファイルと必要資材を検証して保存する
+4. `reboot` を送り、保存した設定を反映する
+
+v2 の `config` は再起動しない。証明書を先に転送するのは、保存前検証で
+「必要な資材が揃っているか」「秘密鍵が指定パスワードで復号できるか」を
+確認できるようにするためである。失敗した場合は新しい Wi-Fi プロファイルを
+保存しないので、端末は従来の設定で起動できる。ただし、先に転送した証明書・鍵は
+保存済みのものを置き換える。失敗時は同じ画面から修正して再試行する。
+
+- EAP 方式は `tls` / `peap` / `ttls-eap` / `ttls-mschapv2` / `ttls-mschap` / `ttls-pap` / `ttls-chap` / `fast`。
+- Enterprise リンクは `wpa` / `wpa2` / `wpa3` / `suiteb`。
+- サーバー信頼方式は `ca` / `bundle` / `none`。`none` は WPA3/Suite-B で使えない。
+- 証明書は PEM で 4095 バイトまで、PAC はバイナリで 512〜4096 バイト。
+- `check_cert_time` は端末に RTC がないため、起動直後の EAP では失敗し得る。通常は `false`。
+- 古いファームウェアは `capabilities` に `unknown_command` を返す。Web UI はこの場合 EAP 設定を拒否する。
+
+プロトコルの詳細は [`../esp_webcam/README.md`](../esp_webcam/README.md) を参照する。
+
 ## 証明書・鍵・PACの登録
 
 資材は`ca`（認証サーバーのCA）、`client`（クライアント証明書）、`key`（秘密鍵）、`pac`。
