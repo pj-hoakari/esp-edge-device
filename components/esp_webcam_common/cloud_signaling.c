@@ -32,6 +32,14 @@ static const char *TAG = "cloud";
 #define SIGNAL_POLL_MS 300
 #define ANSWER_POLL_MS 100
 #define SESSION_GIVE_UP_MS 30000
+/* Sessions older than 5 minutes are left over from closed observation pages.
+ * Exactly 300 seconds is still acceptable; strictly older is ignored. */
+#define SESSION_MAX_AGE_SECONDS (5 * 60)
+/* The cloud task starts SNTP, so the wall clock can initially be unsynchronized.
+ * Reject timestamps more than 60 seconds ahead of it; a device whose clock is
+ * behind then ignores all sessions until the clock is set instead of accepting
+ * hours-old sessions as if they were new. */
+#define SESSION_FUTURE_SKEW_SECONDS 60
 
 static void wipe(void *data, size_t size)
 {
@@ -83,7 +91,79 @@ static bool document_id(const char *name, char *out, size_t size)
     return true;
 }
 
+static bool parse_uint_digits(const char *text, int count, int *out)
+{
+    int value = 0;
+    for (int i = 0; i < count; i++) {
+        if (text[i] < '0' || text[i] > '9') return false;
+        value = value * 10 + (text[i] - '0');
+    }
+    *out = value;
+    return true;
+}
+
+static bool is_leap_year(int year)
+{
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+static int days_in_month(int year, int month)
+{
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2 && is_leap_year(year)) return 29;
+    return days[month - 1];
+}
+
+/* Days since 1970-01-01 for a proleptic Gregorian date (civil-from-days
+ * inverse, no dependency on timegm/strptime). */
+static int64_t days_from_civil(int year, int month, int day)
+{
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = (unsigned)(year - era * 400);
+    const unsigned doy =
+        (153 * (unsigned)(month + (month > 2 ? -3 : 9)) + 2) / 5 + (unsigned)day - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+/* Parses Firestore RFC3339 UTC timestamps: YYYY-MM-DDTHH:MM:SS[.fraction]Z.
+ * Fractional seconds are validated but truncated; createdAt comparisons only
+ * need second resolution. */
+static bool parse_rfc3339_utc(const char *text, int64_t *epoch_seconds)
+{
+    if (!text || !epoch_seconds) return false;
+    int year, month, day, hour, minute, second;
+    if (!parse_uint_digits(text, 4, &year) || text[4] != '-' ||
+        !parse_uint_digits(text + 5, 2, &month) || text[7] != '-' ||
+        !parse_uint_digits(text + 8, 2, &day) || text[10] != 'T' ||
+        !parse_uint_digits(text + 11, 2, &hour) || text[13] != ':' ||
+        !parse_uint_digits(text + 14, 2, &minute) || text[16] != ':' ||
+        !parse_uint_digits(text + 17, 2, &second)) return false;
+    if (year < 1970 || year > 9999 || month < 1 || month > 12 ||
+        day < 1 || day > days_in_month(year, month) ||
+        hour > 23 || minute > 59 || second > 59) return false;
+    size_t pos = 19;
+    if (text[pos] == '.') {
+        pos++;
+        if (text[pos] < '0' || text[pos] > '9') return false;
+        while (text[pos] >= '0' && text[pos] <= '9') pos++;
+    }
+    if (text[pos] != 'Z' || text[pos + 1] != '\0') return false;
+    int64_t days = days_from_civil(year, month, day);
+    *epoch_seconds = days * 86400 + hour * 3600 + minute * 60 + second;
+    return true;
+}
+
+static bool session_timestamp_is_fresh(int64_t created_epoch, int64_t now_epoch)
+{
+    if (created_epoch > now_epoch + SESSION_FUTURE_SKEW_SECONDS) return false;
+    if (now_epoch - created_epoch > SESSION_MAX_AGE_SECONDS) return false;
+    return true;
+}
+
 static bool find_new_session(const char *body, const char *handled_created,
+                             int64_t now_epoch_seconds,
                              char *session, size_t session_size,
                              char *created, size_t created_size)
 {
@@ -98,6 +178,9 @@ static bool find_new_session(const char *body, const char *handled_created,
         const char *status = fs_string(fields, "status");
         const char *created_at = fs_timestamp(fields, "createdAt");
         if (!status || strcmp(status, "requested") || !created_at) continue;
+        int64_t created_epoch = 0;
+        if (!parse_rfc3339_utc(created_at, &created_epoch)) continue;
+        if (!session_timestamp_is_fresh(created_epoch, now_epoch_seconds)) continue;
         if (handled_created && handled_created[0] && strcmp(created_at, handled_created) <= 0) continue;
         if (best_created[0] && strcmp(created_at, best_created) <= 0) continue;
         char id[SESSION_ID_SIZE];
@@ -380,8 +463,8 @@ static void cloud_task(void *arg)
                                http, CLOUD_HTTP_MAX, &status)) {
                 char id[SESSION_ID_SIZE];
                 char created[CREATED_AT_SIZE];
-                if (find_new_session(http, handled_created, id, sizeof(id),
-                                     created, sizeof(created))) {
+                if (find_new_session(http, handled_created, (int64_t)time(NULL),
+                                     id, sizeof(id), created, sizeof(created))) {
                     memcpy(target, id, sizeof(target));
                     memcpy(target_created, created, sizeof(target_created));
                     target_since = now;

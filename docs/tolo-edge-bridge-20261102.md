@@ -85,6 +85,14 @@ tenants/{tenantId}/events/{eventId}/edgeDevices/{edgeDeviceId}/sessions/{session
 
 - セッションは観測ページ（console）が BFF 経由の `RequestConnection` で作る
 - ESP は `sessions` を `?pageSize=10` で読み、`status == "requested"` を探す
+  - `createdAt`（Firestore の RFC3339 UTC タイムスタンプ）が現在より5分（300秒）を
+    超えて古いセッションは、閉じた観測ページの残骸とみなして無視する。
+    ちょうど300秒は有効、301秒以上を無視する
+  - 端末の時計が SNTP で未同期の間に古いセッションを拾わないよう、`createdAt` が
+    端末の現在時刻より60秒を超えて未来のセッションも無視する
+  - `createdAt` が解釈できないセッションは新しいセッションとして採用しない
+  - 処理済みの最新 `createdAt` 以前のセッションは従来どおり無視する
+  - 新しさの選択は、有効な新鮮なセッションの中から最新の `createdAt` を選ぶ
 - ESP は `signals` を `?pageSize=20` で読み、`from == "console"` の description/offer を探す
 - ESP は answer を `from: "edge"` で書く
   - `createdAt` は `batchWrite` の `updateTransforms` で `REQUEST_TIME` を設定する

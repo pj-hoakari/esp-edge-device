@@ -507,6 +507,228 @@ static void write_answer_retries_the_same_request(void)
     assert_logs_hide_tokens();
 }
 
+static const int64_t TEST_NOW = 1797422400; /* 2026-12-16T12:00:00Z */
+
+static void format_utc(int64_t epoch, char *out, size_t size)
+{
+    time_t value = (time_t)epoch;
+    struct tm *utc = gmtime(&value);
+    assert(utc);
+    int written = snprintf(out, size, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                           utc->tm_year + 1900, utc->tm_mon + 1, utc->tm_mday,
+                           utc->tm_hour, utc->tm_min, utc->tm_sec);
+    assert(written > 0 && (size_t)written < size);
+}
+
+static cJSON *make_documents_root(cJSON **documents_out)
+{
+    cJSON *root = cJSON_CreateObject();
+    assert(root);
+    cJSON *documents = cJSON_AddArrayToObject(root, "documents");
+    assert(documents);
+    *documents_out = documents;
+    return root;
+}
+
+static void add_session_document(cJSON *documents, const char *id,
+                                 const char *status, const char *created_at)
+{
+    cJSON *document = cJSON_CreateObject();
+    assert(document);
+    char name[256];
+    int written = snprintf(name, sizeof(name),
+                           "projects/project-1/databases/(default)/documents/tenants/"
+                           "tenant-1/events/event-1/edgeDevices/0123456789abcdef/"
+                           "sessions/%s", id);
+    assert(written > 0 && (size_t)written < sizeof(name));
+    cJSON_AddStringToObject(document, "name", name);
+    cJSON *fields = cJSON_AddObjectToObject(document, "fields");
+    assert(fields);
+    cJSON *status_entry = cJSON_AddObjectToObject(fields, "status");
+    cJSON_AddStringToObject(status_entry, "stringValue", status);
+    cJSON *created_entry = cJSON_AddObjectToObject(fields, "createdAt");
+    if (created_at) cJSON_AddStringToObject(created_entry, "timestampValue", created_at);
+    cJSON_AddItemToArray(documents, document);
+}
+
+static bool find_session_in_root(cJSON *root, int64_t now, const char *handled,
+                                 char *session, size_t session_size,
+                                 char *created, size_t created_size)
+{
+    char *body = cJSON_PrintUnformatted(root);
+    assert(body);
+    cJSON_Delete(root);
+    bool found = find_new_session(body, handled, now, session, session_size,
+                                  created, created_size);
+    free(body);
+    return found;
+}
+
+static void timestamp_parser_accepts_and_rejects(void)
+{
+    int64_t epoch = -1;
+    assert(parse_rfc3339_utc("1970-01-01T00:00:00Z", &epoch) && epoch == 0);
+    assert(parse_rfc3339_utc("2000-02-29T00:00:00Z", &epoch) && epoch == 951782400);
+    assert(parse_rfc3339_utc("2024-03-01T00:00:00.123456Z", &epoch) &&
+           epoch == 1709251200);
+    assert(parse_rfc3339_utc("2026-12-16T12:00:00Z", &epoch) &&
+           epoch == TEST_NOW);
+    const char *const invalid[] = {
+        "", "2026-12-16T12:00:00", "2026-12-16 12:00:00Z",
+        "2026-13-01T00:00:00Z", "2026-00-01T00:00:00Z",
+        "2026-01-00T00:00:00Z", "2026-02-29T00:00:00Z",
+        "2024-02-30T00:00:00Z", "2024-01-01T24:00:00Z",
+        "2024-01-01T00:60:00Z", "2024-01-01T00:00:60Z",
+        "2024-01-01T00:00:00.Z", "2024-01-01T00:00:00+00:00",
+        "2024-01-01T00:00:00Zx", "1969-12-31T23:59:59Z",
+        "2024-01-01T00:00:00.123456", "abcd-01-01T00:00:00Z",
+        "2024-01-01T00:00:00z",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        epoch = 123;
+        assert(!parse_rfc3339_utc(invalid[i], &epoch));
+    }
+}
+
+static void fresh_requested_session_selects_newest(void)
+{
+    int64_t now = 0;
+    assert(parse_rfc3339_utc("2026-12-16T12:00:00Z", &now));
+    char older[CREATED_AT_SIZE], middle[CREATED_AT_SIZE], newest[CREATED_AT_SIZE];
+    format_utc(now - 120, older, sizeof(older));
+    format_utc(now - 60, middle, sizeof(middle));
+    format_utc(now - 10, newest, sizeof(newest));
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    add_session_document(documents, "s-newest", "requested", newest);
+    add_session_document(documents, "s-older", "requested", older);
+    add_session_document(documents, "s-other-status", "accepted", newest);
+    add_session_document(documents, "s-middle", "requested", middle);
+    char session[SESSION_ID_SIZE] = {0};
+    char created[CREATED_AT_SIZE] = {0};
+    assert(find_session_in_root(root, now, NULL, session, sizeof(session),
+                                created, sizeof(created)));
+    assert(!strcmp(session, "s-newest"));
+    assert(!strcmp(created, newest));
+}
+
+static void stale_requested_session_is_ignored(void)
+{
+    char stale[CREATED_AT_SIZE], fresh[CREATED_AT_SIZE];
+    format_utc(TEST_NOW - 3600, stale, sizeof(stale));
+    format_utc(TEST_NOW - 30, fresh, sizeof(fresh));
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    add_session_document(documents, "s-stale", "requested", stale);
+    add_session_document(documents, "s-fresh", "requested", fresh);
+    char session[SESSION_ID_SIZE] = {0};
+    char created[CREATED_AT_SIZE] = {0};
+    assert(find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
+                                created, sizeof(created)));
+    assert(!strcmp(session, "s-fresh"));
+    assert(!strcmp(created, fresh));
+
+    documents = NULL;
+    root = make_documents_root(&documents);
+    add_session_document(documents, "s-stale-only", "requested", stale);
+    session[0] = 0;
+    created[0] = 0;
+    assert(!find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
+                                 created, sizeof(created)));
+}
+
+static void session_age_boundary_is_300_seconds(void)
+{
+    char at_limit[CREATED_AT_SIZE], over_limit[CREATED_AT_SIZE];
+    format_utc(TEST_NOW - 300, at_limit, sizeof(at_limit));
+    format_utc(TEST_NOW - 301, over_limit, sizeof(over_limit));
+
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    add_session_document(documents, "s-300", "requested", at_limit);
+    char session[SESSION_ID_SIZE] = {0};
+    char created[CREATED_AT_SIZE] = {0};
+    assert(find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
+                                created, sizeof(created)));
+    assert(!strcmp(session, "s-300"));
+
+    documents = NULL;
+    root = make_documents_root(&documents);
+    add_session_document(documents, "s-301", "requested", over_limit);
+    session[0] = 0;
+    created[0] = 0;
+    assert(!find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
+                                 created, sizeof(created)));
+}
+
+static void future_skew_and_invalid_timestamps_are_ignored(void)
+{
+    char within_skew[CREATED_AT_SIZE], over_skew[CREATED_AT_SIZE];
+    char far_future[CREATED_AT_SIZE];
+    format_utc(TEST_NOW + 60, within_skew, sizeof(within_skew));
+    format_utc(TEST_NOW + 61, over_skew, sizeof(over_skew));
+    format_utc(TEST_NOW + 86400, far_future, sizeof(far_future));
+
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    add_session_document(documents, "s-skew-60", "requested", within_skew);
+    char session[SESSION_ID_SIZE] = {0};
+    char created[CREATED_AT_SIZE] = {0};
+    assert(find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
+                                created, sizeof(created)));
+    assert(!strcmp(session, "s-skew-60"));
+
+    const char *const rejected[] = {
+        over_skew, far_future, "not-a-timestamp", "2026-12-16T12:00:00",
+        "2026-02-29T12:00:00Z",
+    };
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+        documents = NULL;
+        root = make_documents_root(&documents);
+        add_session_document(documents, "s-rejected", "requested", rejected[i]);
+        session[0] = 0;
+        created[0] = 0;
+        assert(!find_session_in_root(root, TEST_NOW, NULL, session,
+                                     sizeof(session), created, sizeof(created)));
+    }
+
+    /* Clock still at 1970 (before SNTP sync): real sessions look far future. */
+    documents = NULL;
+    root = make_documents_root(&documents);
+    add_session_document(documents, "s-future-for-unsynced", "requested",
+                         "2026-12-16T12:00:00Z");
+    session[0] = 0;
+    created[0] = 0;
+    assert(!find_session_in_root(root, 0, NULL, session, sizeof(session),
+                                 created, sizeof(created)));
+}
+
+static void handled_created_still_filters_fresh_sessions(void)
+{
+    char handled[CREATED_AT_SIZE], newer[CREATED_AT_SIZE];
+    format_utc(TEST_NOW - 200, handled, sizeof(handled));
+    format_utc(TEST_NOW - 150, newer, sizeof(newer));
+
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    add_session_document(documents, "s-handled", "requested", handled);
+    add_session_document(documents, "s-newer", "requested", newer);
+    char session[SESSION_ID_SIZE] = {0};
+    char created[CREATED_AT_SIZE] = {0};
+    assert(find_session_in_root(root, TEST_NOW, handled, session, sizeof(session),
+                                created, sizeof(created)));
+    assert(!strcmp(session, "s-newer"));
+    assert(!strcmp(created, newer));
+
+    documents = NULL;
+    root = make_documents_root(&documents);
+    add_session_document(documents, "s-handled-only", "requested", handled);
+    session[0] = 0;
+    created[0] = 0;
+    assert(!find_session_in_root(root, TEST_NOW, handled, session, sizeof(session),
+                                 created, sizeof(created)));
+}
+
 int main(void)
 {
     rotated_event_access_reissues_without_refresh();
@@ -516,6 +738,12 @@ int main(void)
     firestore_auth_failure_reissues_and_retries(403);
     firestore_auth_failure_retries_only_once();
     write_answer_retries_the_same_request();
-    puts("cloud signaling token reissue and Firestore retry tests passed");
+    timestamp_parser_accepts_and_rejects();
+    fresh_requested_session_selects_newest();
+    stale_requested_session_is_ignored();
+    session_age_boundary_is_300_seconds();
+    future_skew_and_invalid_timestamps_are_ignored();
+    handled_created_still_filters_fresh_sessions();
+    puts("cloud signaling token reissue, Firestore retry, and session freshness tests passed");
     return 0;
 }
