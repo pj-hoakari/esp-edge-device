@@ -144,6 +144,8 @@ Wi-Fi パスワードとトークンは JSON にもログにも出さない。
 - `signals` や answer の Firestore 操作が再試行後も 401/403 なら、対象セッションを
   破棄して `sessions` を再取得し、新しいセッションへ素早く切り替える。トークン
   再発行は同じ失敗ウィンドウで 5 秒間抑止する。
+- offer を送る前の待機中は 2 秒ごとに `sessions` を読み直し、より新しい新鮮な
+  セッションがあれば切り替える。offer 送信後と接続中は切り替えない。
 - `sessions` 一覧は `pageSize=40` で読み、新鮮な候補がなければ `nextPageToken` で
   最大 5 ページ（最大 200 文書）まで有界に辿る。
 - 資格情報を送る経路は HTTPS を必須にする。`CONFIG_WEBCAM_ALLOW_INSECURE_HTTP`

@@ -109,6 +109,12 @@ tenants/{tenantId}/events/{eventId}/edgeDevices/{edgeDeviceId}/sessions/{session
   - 処理済みの最新 `createdAt` 以前のセッションは、パース済み時刻の比較で従来どおり無視する
   - 新しさの選択は、有効な新鮮なセッションの中からパース済みの最新 `createdAt` を選ぶ
     （小数桁が混在する文字列の辞書順には依存しない）
+  - いったん target を保持しても、offer を送る前でまだ接続が確立していない間は
+    2 秒ごとに `sessions` を読み直し、現在の target より新しい新鮮なセッションが
+    あればそちらへ切り替える（観測ページの再読み込み・再オープンで、5 分以内の
+    旧セッションが残ったままでも新しいページを待たせない）。offer 送信後・
+    接続中は既存 peer を守るため切り替えない。切り替え時は offer/answer 状態と
+    待機中の SDP を破棄し、旧 target の `createdAt` を処理済みとして記録する
 - ESP は `signals` を `?pageSize=20` で読み、`from == "console"` の description/offer を探す
 - ESP は answer を `from: "edge"` で書く
   - `createdAt` は `batchWrite` の `updateTransforms` で `REQUEST_TIME` を設定する
