@@ -1008,17 +1008,19 @@ static void session_poll_paginates_bounded_until_fresh(void)
     assert(!strcmp(list_queries[1],
                    "?pageSize=40&pageToken=tok%2F1%2Babc%3D%3D"));
 
-    /* A fresh candidate in the first page stops pagination immediately. */
+    /* A fresh candidate on the first page does not stop the bounded scan:
+     * the next page is still checked so a newer session there can win. */
     reset_fakes();
     make_session(&settings, &session, (int64_t)time(NULL) + 3600);
-    queue_sessions_page("unused-token", "s-first", fresh);
+    queue_sessions_page("next-token", "s-first", fresh);
+    queue_sessions_page(NULL, "s-second", fresh);
     id[0] = 0;
     created = (rfc3339_time_t){0};
     assert(fetch_new_session(&settings, &session, base, response,
                              sizeof(response), NULL, &now_time, id, sizeof(id),
                              &created, TEST_NOW, &blocked));
     assert(!strcmp(id, "s-first"));
-    assert(list_count == 1);
+    assert(list_count == 2);
 
     /* Only SESSION_MAX_PAGES pages are read when every page is stale. */
     reset_fakes();
@@ -1036,6 +1038,316 @@ static void session_poll_paginates_bounded_until_fresh(void)
                               &created, TEST_NOW, &blocked));
     assert(!id[0]);
     assert(list_count == SESSION_MAX_PAGES);
+}
+
+static void session_poll_chooses_newest_fresh_across_pages(void)
+{
+    const char *base =
+        "tenants/tenant-1/events/event-1/edgeDevices/0123456789abcdef";
+    char page1_created[CREATED_AT_SIZE], page2_created[CREATED_AT_SIZE];
+    char handled_text[CREATED_AT_SIZE];
+    char response[LIST_BODY_MAX];
+    reset_fakes();
+    cloud_settings_t settings;
+    make_settings(&settings);
+    firebase_session_t session;
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    rfc3339_time_t now_time = {TEST_NOW, 0};
+    char id[SESSION_ID_SIZE] = {0};
+    rfc3339_time_t created = {0};
+    int64_t blocked = 0;
+
+    /* Page 1 has the older fresh candidate (with nanoseconds), page 2 has the
+     * globally newest one. */
+    format_utc_fraction(TEST_NOW - 30, ".123456789Z", page1_created,
+                        sizeof(page1_created));
+    format_utc_fraction(TEST_NOW - 10, ".000000001Z", page2_created,
+                        sizeof(page2_created));
+    queue_sessions_page("page-2", "s-page1-older", page1_created);
+    queue_sessions_page(NULL, "s-page2-newer", page2_created);
+    assert(fetch_new_session(&settings, &session, base, response,
+                             sizeof(response), NULL, &now_time, id, sizeof(id),
+                             &created, TEST_NOW, &blocked));
+    assert(!strcmp(id, "s-page2-newer"));
+    assert_time(created, TEST_NOW - 10, 1);
+    assert(list_count == 2);
+
+    /* Newest on page 1, older on page 2: still picks page 1 after scanning. */
+    reset_fakes();
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    queue_sessions_page("page-2", "s-page1-newer", page2_created);
+    queue_sessions_page(NULL, "s-page2-older", page1_created);
+    id[0] = 0;
+    created = (rfc3339_time_t){0};
+    assert(fetch_new_session(&settings, &session, base, response,
+                             sizeof(response), NULL, &now_time, id, sizeof(id),
+                             &created, TEST_NOW, &blocked));
+    assert(!strcmp(id, "s-page1-newer"));
+    assert_time(created, TEST_NOW - 10, 1);
+    assert(list_count == 2);
+
+    /* Same second, 1 ns apart: parsed nanoseconds decide across pages. */
+    reset_fakes();
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    char almost[CREATED_AT_SIZE], one_ns_newer[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 10, ".123456789Z", almost, sizeof(almost));
+    format_utc_fraction(TEST_NOW - 10, ".123456790Z", one_ns_newer,
+                        sizeof(one_ns_newer));
+    queue_sessions_page("page-2", "s-almost", almost);
+    queue_sessions_page(NULL, "s-one-ns-newer", one_ns_newer);
+    id[0] = 0;
+    created = (rfc3339_time_t){0};
+    assert(fetch_new_session(&settings, &session, base, response,
+                             sizeof(response), NULL, &now_time, id, sizeof(id),
+                             &created, TEST_NOW, &blocked));
+    assert(!strcmp(id, "s-one-ns-newer"));
+    assert_time(created, TEST_NOW - 10, 123456790);
+    assert(list_count == 2);
+
+    /* Handled watermark is applied on every page; page 1's handled session is
+     * skipped and page 2's newer fresh session wins. */
+    reset_fakes();
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    format_utc_fraction(TEST_NOW - 100, ".000000000Z", handled_text,
+                        sizeof(handled_text));
+    rfc3339_time_t handled = parse_ok(handled_text);
+    queue_sessions_page("page-2", "s-handled", handled_text);
+    queue_sessions_page(NULL, "s-later", page1_created);
+    id[0] = 0;
+    created = (rfc3339_time_t){0};
+    assert(fetch_new_session(&settings, &session, base, response,
+                             sizeof(response), &handled, &now_time, id,
+                             sizeof(id), &created, TEST_NOW, &blocked));
+    assert(!strcmp(id, "s-later"));
+    assert_time(created, TEST_NOW - 30, 123456789);
+    assert(list_count == 2);
+}
+
+static void session_poll_stops_on_repeated_page_token(void)
+{
+    const char *base =
+        "tenants/tenant-1/events/event-1/edgeDevices/0123456789abcdef";
+    char stale[CREATED_AT_SIZE];
+    char response[LIST_BODY_MAX];
+    format_utc(TEST_NOW - 3600, stale, sizeof(stale));
+    reset_fakes();
+    cloud_settings_t settings;
+    make_settings(&settings);
+    firebase_session_t session;
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    rfc3339_time_t now_time = {TEST_NOW, 0};
+    char id[SESSION_ID_SIZE] = {0};
+    rfc3339_time_t created = {0};
+    int64_t blocked = 0;
+
+    queue_sessions_page("same-token", "s-stale-1", stale);
+    queue_sessions_page("same-token", "s-stale-2", stale);
+    queue_sessions_page(NULL, "s-never", stale);
+    assert(!fetch_new_session(&settings, &session, base, response,
+                              sizeof(response), NULL, &now_time, id, sizeof(id),
+                              &created, TEST_NOW, &blocked));
+    assert(!id[0]);
+    assert(list_count == 2);
+}
+
+typedef struct {
+    const char *id;
+    const char *created_at;
+} session_doc_t;
+
+static void queue_sessions_docs(const char *next_page_token,
+                                const session_doc_t *docs, size_t count)
+{
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    for (size_t i = 0; i < count; i++)
+        add_session_document(documents, docs[i].id, "requested", docs[i].created_at);
+    if (next_page_token)
+        cJSON_AddStringToObject(root, "nextPageToken", next_page_token);
+    char *body = cJSON_PrintUnformatted(root);
+    assert(body);
+    queue_list_body(body);
+    free(body);
+    cJSON_Delete(root);
+}
+
+static void make_waiting_target(cloud_signaling_state_t *state, const char *id,
+                                const char *created_at)
+{
+    memset(state, 0, sizeof(*state));
+    snprintf(state->target, sizeof(state->target), "%s", id);
+    state->target_created = parse_ok(created_at);
+    state->target_has_created = true;
+    state->target_since = 1000;
+}
+
+static bool try_switch(cloud_signaling_state_t *state, bool active, int64_t now_ms)
+{
+    const char *base =
+        "tenants/tenant-1/events/event-1/edgeDevices/0123456789abcdef";
+    char response[LIST_BODY_MAX];
+    cloud_settings_t settings;
+    make_settings(&settings);
+    firebase_session_t session;
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    rfc3339_time_t now_time = {TEST_NOW, 0};
+    int64_t blocked = 0;
+    return switch_to_newer_session(&settings, &session, base, response,
+                                   sizeof(response), state, active, &now_time,
+                                   now_ms, &blocked);
+}
+
+static void waiting_target_switches_to_newer_fresh_session(void)
+{
+    const int64_t now_ms = 5000;
+    char old_created[CREATED_AT_SIZE], new_created[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 20, ".100000000Z", old_created,
+                        sizeof(old_created));
+    format_utc_fraction(TEST_NOW - 5, ".200000000Z", new_created,
+                        sizeof(new_created));
+    cloud_signaling_state_t state;
+    make_waiting_target(&state, "s-old", old_created);
+    state.write_sdp = malloc(8);
+    assert(state.write_sdp);
+    snprintf(state.write_sdp, 8, "%s", "v=0sdp");
+    snprintf(state.write_session, sizeof(state.write_session), "%s", "s-old");
+
+    reset_fakes();
+    session_doc_t docs[] = {
+        {"s-old", old_created},
+        {"s-new", new_created},
+    };
+    queue_sessions_docs(NULL, docs, sizeof(docs) / sizeof(docs[0]));
+    assert(try_switch(&state, false, now_ms));
+    assert(!strcmp(state.target, "s-new"));
+    assert_time(state.target_created, TEST_NOW - 5, 200000000);
+    assert(state.target_has_created);
+    assert(!state.offer_submitted);
+    assert(!state.answer_written);
+    assert(state.target_since == now_ms);
+    assert(state.write_sdp == NULL);
+    assert(!state.write_session[0]);
+    assert(state.next_session_poll == 0);
+    assert(state.next_signal_poll == 0);
+    /* The replaced target stays handled, so it cannot be picked again. */
+    assert(state.handled_has_created);
+    assert_time(state.handled_created, TEST_NOW - 20, 100000000);
+    assert(list_count == 1);
+    assert(!strcmp(list_queries[0], "?pageSize=40"));
+}
+
+static void waiting_target_ignores_same_or_older_session(void)
+{
+    char old_created[CREATED_AT_SIZE], older_created[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 20, ".100000000Z", old_created,
+                        sizeof(old_created));
+    format_utc_fraction(TEST_NOW - 100, ".000000000Z", older_created,
+                        sizeof(older_created));
+    cloud_signaling_state_t state;
+    make_waiting_target(&state, "s-old", old_created);
+
+    reset_fakes();
+    session_doc_t same[] = {{"s-old", old_created}};
+    queue_sessions_docs(NULL, same, 1);
+    assert(!try_switch(&state, false, 5000));
+    assert(!strcmp(state.target, "s-old"));
+    assert(state.target_since == 1000);
+    assert(!state.handled_has_created);
+    assert(state.next_signal_poll == 0);
+
+    reset_fakes();
+    session_doc_t older[] = {{"s-older", older_created}};
+    queue_sessions_docs(NULL, older, 1);
+    assert(!try_switch(&state, false, 5000));
+    assert(!strcmp(state.target, "s-old"));
+    assert(state.target_since == 1000);
+    assert(!state.handled_has_created);
+}
+
+static void active_or_submitted_target_is_not_switched(void)
+{
+    char old_created[CREATED_AT_SIZE], new_created[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 20, ".100000000Z", old_created,
+                        sizeof(old_created));
+    format_utc_fraction(TEST_NOW - 5, ".200000000Z", new_created,
+                        sizeof(new_created));
+    cloud_signaling_state_t state;
+    make_waiting_target(&state, "s-old", old_created);
+
+    reset_fakes();
+    session_doc_t docs[] = {{"s-new", new_created}};
+    queue_sessions_docs(NULL, docs, 1);
+    assert(!try_switch(&state, true, 5000));
+    assert(!strcmp(state.target, "s-old"));
+    assert(list_count == 0);
+
+    state.offer_submitted = true;
+    assert(!try_switch(&state, false, 5000));
+    assert(!strcmp(state.target, "s-old"));
+    assert(list_count == 0);
+}
+
+static void handled_and_target_watermarks_do_not_skip_newer_target(void)
+{
+    char handled_text[CREATED_AT_SIZE], between[CREATED_AT_SIZE];
+    char old_created[CREATED_AT_SIZE], new_created[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 100, ".000000000Z", handled_text,
+                        sizeof(handled_text));
+    format_utc_fraction(TEST_NOW - 50, ".000000000Z", between, sizeof(between));
+    format_utc_fraction(TEST_NOW - 20, ".000000000Z", old_created,
+                        sizeof(old_created));
+    format_utc_fraction(TEST_NOW - 5, ".000000000Z", new_created,
+                        sizeof(new_created));
+    cloud_signaling_state_t state;
+    make_waiting_target(&state, "s-old", old_created);
+    state.handled_created = parse_ok(handled_text);
+    state.handled_has_created = true;
+
+    reset_fakes();
+    session_doc_t docs[] = {
+        {"s-handled", handled_text},
+        {"s-between", between},
+        {"s-old", old_created},
+        {"s-new", new_created},
+    };
+    queue_sessions_docs(NULL, docs, sizeof(docs) / sizeof(docs[0]));
+    assert(try_switch(&state, false, 5000));
+    assert(!strcmp(state.target, "s-new"));
+    assert_time(state.target_created, TEST_NOW - 5, 0);
+    assert_time(state.handled_created, TEST_NOW - 20, 0);
+}
+
+static void stale_or_boundary_session_does_not_switch(void)
+{
+    char old_created[CREATED_AT_SIZE], boundary_created[CREATED_AT_SIZE];
+    char just_over_created[CREATED_AT_SIZE];
+    char too_far_future[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 200, ".000000000Z", old_created,
+                        sizeof(old_created));
+    /* Exactly 300 seconds old is still fresh, but older than the target. */
+    format_utc_fraction(TEST_NOW - 300, ".000000000Z", boundary_created,
+                        sizeof(boundary_created));
+    /* 1 ns over the 300s age limit: stale. */
+    format_utc_fraction(TEST_NOW - 301, ".999999999Z", just_over_created,
+                        sizeof(just_over_created));
+    /* 1 ns over the 60s future skew limit: invalid. */
+    format_utc_fraction(TEST_NOW + 60, ".000000001Z", too_far_future,
+                        sizeof(too_far_future));
+    cloud_signaling_state_t state;
+    make_waiting_target(&state, "s-old", old_created);
+
+    reset_fakes();
+    session_doc_t docs[] = {
+        {"s-boundary", boundary_created},
+        {"s-stale", just_over_created},
+        {"s-future", too_far_future},
+    };
+    queue_sessions_docs(NULL, docs, sizeof(docs) / sizeof(docs[0]));
+    assert(!try_switch(&state, false, 5000));
+    assert(!strcmp(state.target, "s-old"));
+    assert_time(state.target_created, TEST_NOW - 200, 0);
+    assert(state.target_since == 1000);
+    assert(!state.handled_has_created);
 }
 
 static void discarding_target_resets_state_and_remembers_timestamp(void)
@@ -1068,6 +1380,7 @@ static void discarding_target_resets_state_and_remembers_timestamp(void)
     assert(!state.write_session[0]);
     assert(state.target_since == 0);
     assert(state.next_session_poll == 0);
+    assert(state.next_session_recheck == 0);
     assert(state.next_signal_poll == 0);
     assert(state.next_answer_poll == 0);
     assert(state.handled_has_created);
@@ -1101,6 +1414,13 @@ int main(void)
     fractional_timestamps_choose_newest_and_filter_handled();
     handled_created_still_filters_fresh_sessions();
     session_poll_paginates_bounded_until_fresh();
+    session_poll_chooses_newest_fresh_across_pages();
+    session_poll_stops_on_repeated_page_token();
+    waiting_target_switches_to_newer_fresh_session();
+    waiting_target_ignores_same_or_older_session();
+    active_or_submitted_target_is_not_switched();
+    handled_and_target_watermarks_do_not_skip_newer_target();
+    stale_or_boundary_session_does_not_switch();
     discarding_target_resets_state_and_remembers_timestamp();
     device_clock_skew_limitation_is_explicit();
     puts("cloud signaling token reissue, Firestore retry, and session freshness tests passed");

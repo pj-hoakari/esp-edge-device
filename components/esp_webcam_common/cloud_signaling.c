@@ -28,13 +28,18 @@ static const char *TAG = "cloud";
 #define CREATED_AT_SIZE 40
 #define CLOUD_STACK_SIZE 40960
 #define CLOUD_HTTP_MAX (32 * 1024)
-/* List sessions in bounded pages (a 32 KiB HTTP buffer per response) and stop
- * as soon as a fresh candidate is found, so more than 10 stale session
- * documents cannot hide a fresh one behind the first page. */
+/* List sessions in bounded pages (a 32 KiB HTTP buffer per response, reused
+ * page by page) and scan up to SESSION_MAX_PAGES pages so more than 10 stale
+ * session documents cannot hide a fresh one behind the first page. The newest
+ * fresh candidate across all scanned pages wins. */
 #define SESSION_PAGE_SIZE 40
 #define SESSION_MAX_PAGES 5
 #define PAGE_TOKEN_SIZE 256
 #define SESSION_POLL_MS 1000
+/* While a target is held but its offer has not been submitted yet, re-read the
+ * session list at a lower rate. This lets a newer observation page take over
+ * within a few seconds instead of waiting for SESSION_GIVE_UP_MS. */
+#define SESSION_RECHECK_MS 2000
 #define SIGNAL_POLL_MS 300
 #define ANSWER_POLL_MS 100
 #define SESSION_GIVE_UP_MS 30000
@@ -498,6 +503,8 @@ static bool fetch_new_session(const cloud_settings_t *settings,
     char path[320];
     snprintf(path, sizeof(path), "%s/sessions", base);
     char page_token[PAGE_TOKEN_SIZE] = {0};
+    bool found = false;
+    rfc3339_time_t best_created = {0};
     for (int page = 0; page < SESSION_MAX_PAGES; page++) {
         char query[1024];
         int written;
@@ -517,13 +524,26 @@ static bool fetch_new_session(const cloud_settings_t *settings,
         if (!firestore_list_recovering(settings, session, path, query,
                                        http, http_size, &status, now_ms,
                                        auth_recovery_blocked_until))
-            return false;
-        if (find_new_session(http, handled_created, now_time, session_id,
-                             session_id_size, created))
-            return true;
-        if (!json_next_page_token(http, page_token, sizeof(page_token))) return false;
+            break;
+        char candidate[SESSION_ID_SIZE];
+        rfc3339_time_t candidate_created = {0};
+        bool have_candidate = find_new_session(http, handled_created, now_time,
+                                               candidate, sizeof(candidate),
+                                               &candidate_created);
+        if (have_candidate && strlen(candidate) < session_id_size &&
+            (!found ||
+             compare_rfc3339_time(&candidate_created, &best_created) > 0)) {
+            memcpy(session_id, candidate, strlen(candidate) + 1);
+            best_created = candidate_created;
+            *created = candidate_created;
+            found = true;
+        }
+        char next_token[PAGE_TOKEN_SIZE];
+        if (!json_next_page_token(http, next_token, sizeof(next_token))) break;
+        if (page_token[0] && !strcmp(next_token, page_token)) break;
+        memcpy(page_token, next_token, strlen(next_token) + 1);
     }
-    return false;
+    return found;
 }
 
 static void start_sntp(void)
@@ -546,6 +566,7 @@ typedef struct {
     char write_session[SESSION_ID_SIZE];
     int64_t target_since;
     int64_t next_session_poll;
+    int64_t next_session_recheck;
     int64_t next_signal_poll;
     int64_t next_answer_poll;
 } cloud_signaling_state_t;
@@ -568,6 +589,7 @@ static void discard_target(cloud_signaling_state_t *state, bool remember_handled
     state->write_session[0] = 0;
     state->target_since = 0;
     state->next_session_poll = 0;
+    state->next_session_recheck = 0;
     state->next_signal_poll = 0;
     state->next_answer_poll = 0;
     if (state->write_sdp) {
@@ -575,6 +597,60 @@ static void discard_target(cloud_signaling_state_t *state, bool remember_handled
         free(state->write_sdp);
         state->write_sdp = NULL;
     }
+}
+
+/* While waiting for the offer of the current target, a newer fresh session
+ * means another observation page opened (the old page may have been closed or
+ * reloaded without the bridge deleting its session). Match the mock: the
+ * newest fresh session wins while waiting. An established connection or an
+ * offer/answer exchange in progress is never disturbed. Returns true when the
+ * target was replaced. */
+static bool switch_to_newer_session(const cloud_settings_t *settings,
+                                    firebase_session_t *session,
+                                    const char *base,
+                                    char *http, size_t http_size,
+                                    cloud_signaling_state_t *state,
+                                    bool active,
+                                    const rfc3339_time_t *now_time,
+                                    int64_t now_ms,
+                                    int64_t *auth_recovery_blocked_until)
+{
+    if (!state->target[0] || state->offer_submitted || active) return false;
+
+    /* Only sessions strictly newer than the current target (or the handled
+     * watermark when the target timestamp is unknown) are candidates. */
+    rfc3339_time_t floor = {0};
+    const rfc3339_time_t *floor_ptr = NULL;
+    if (state->target_has_created) {
+        floor = state->target_created;
+        floor_ptr = &floor;
+    } else if (state->handled_has_created) {
+        floor = state->handled_created;
+        floor_ptr = &floor;
+    }
+
+    char id[SESSION_ID_SIZE];
+    rfc3339_time_t created = {0};
+    if (!fetch_new_session(settings, session, base, http, http_size, floor_ptr,
+                           now_time, id, sizeof(id), &created, now_ms,
+                           auth_recovery_blocked_until))
+        return false;
+
+    /* fetch_new_session already filters by the floor, but keep the explicit
+     * comparison so an unknown target timestamp cannot re-adopt the same
+     * document and restart its give-up timer. */
+    if (!strcmp(id, state->target)) return false;
+    if (state->target_has_created &&
+        compare_rfc3339_time(&created, &state->target_created) <= 0)
+        return false;
+
+    ESP_LOGI(TAG, "session %s is newer than %s; switching", id, state->target);
+    discard_target(state, true);
+    memcpy(state->target, id, strlen(id) + 1);
+    state->target_created = created;
+    state->target_has_created = true;
+    state->target_since = now_ms;
+    return true;
 }
 
 static void cloud_task(void *arg)
@@ -662,6 +738,14 @@ static void cloud_task(void *arg)
                 ESP_LOGI(TAG, "session %s requested", state.target);
             }
             state.next_session_poll = now + SESSION_POLL_MS;
+            state.next_session_recheck = now + SESSION_RECHECK_MS;
+        } else if (state.target[0] && !state.offer_submitted && !active &&
+                   now >= state.next_session_recheck) {
+            rfc3339_time_t now_time = {(int64_t)time(NULL), 0};
+            switch_to_newer_session(settings, &session, base, http, CLOUD_HTTP_MAX,
+                                    &state, active, &now_time, now,
+                                    &auth_recovery_blocked_until);
+            state.next_session_recheck = now + SESSION_RECHECK_MS;
         }
 
         if (state.target[0] && !state.offer_submitted && !active &&

@@ -85,11 +85,14 @@ tenants/{tenantId}/events/{eventId}/edgeDevices/{edgeDeviceId}/sessions/{session
 
 - セッションは観測ページ（console）が BFF 経由の `RequestConnection` で作る
 - ESP は `sessions` を `?pageSize=40` で読み、`status == "requested"` を探す
-  - 新鮮な `requested` セッションが見つからない場合は、応答の `nextPageToken` を
-    URL エンコードして `?pageSize=40&pageToken=...` で最大 5 ページ（最大 200 文書）まで
-    辿る。古い文書が 10 件以上残っていても新しいセッションを見落としにくくしつつ、
-    応答は 1 ページずつ 32 KiB バッファに収め、ページ数も有界にする。
-    いずれかのページで新鮮な候補が見つかった時点でページングを止める
+  - 応答に `nextPageToken` がある場合は URL エンコードして
+    `?pageSize=40&pageToken=...` で最大 5 ページ（最大 200 文書）まで辿り、
+    その範囲で見つかった有効な新鮮な `requested` セッションの中から
+    パース済みの最新 `createdAt` を選ぶ。ページの途中では打ち切らず、
+    5 ページに達するか `nextPageToken` が無くなるか、直前と同じページトークンが
+    返ったときに止める。古い文書が 10 件以上残っていても新しいセッションを
+    見落としにくくしつつ、応答は 1 ページずつ 32 KiB バッファに収め、
+    ページ数・メモリも有界にする
   - `createdAt`（Firestore の RFC3339 UTC タイムスタンプ）が現在より5分（300秒）を
     超えて古いセッションは、閉じた観測ページの残骸とみなして無視する。
     小数秒も含めて比較し、ちょうど300秒（例: `300.000000000` 秒）は有効、
@@ -107,8 +110,15 @@ tenants/{tenantId}/events/{eventId}/edgeDevices/{edgeDeviceId}/sessions/{session
     1〜9 桁はゼロ埋めして解釈し、10 桁以上は不正として扱う）
   - `createdAt` が解釈できないセッションは新しいセッションとして採用しない
   - 処理済みの最新 `createdAt` 以前のセッションは、パース済み時刻の比較で従来どおり無視する
-  - 新しさの選択は、有効な新鮮なセッションの中からパース済みの最新 `createdAt` を選ぶ
+  - 新しさの選択は、最大 5 ページの走査範囲で見つかった有効な新鮮なセッションの中から
+    パース済みの最新 `createdAt` を選ぶ
     （小数桁が混在する文字列の辞書順には依存しない）
+  - いったん target を保持しても、offer を送る前でまだ接続が確立していない間は
+    2 秒ごとに `sessions` を読み直し、現在の target より新しい新鮮なセッションが
+    あればそちらへ切り替える（観測ページの再読み込み・再オープンで、5 分以内の
+    旧セッションが残ったままでも新しいページを待たせない）。offer 送信後・
+    接続中は既存 peer を守るため切り替えない。切り替え時は offer/answer 状態と
+    待機中の SDP を破棄し、旧 target の `createdAt` を処理済みとして記録する
 - ESP は `signals` を `?pageSize=20` で読み、`from == "console"` の description/offer を探す
 - ESP は answer を `from: "edge"` で書く
   - `createdAt` は `batchWrite` の `updateTransforms` で `REQUEST_TIME` を設定する
