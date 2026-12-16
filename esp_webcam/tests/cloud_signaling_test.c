@@ -841,6 +841,26 @@ static void handled_created_still_filters_fresh_sessions(void)
                                  &created));
 }
 
+static void device_clock_skew_limitation_is_explicit(void)
+{
+    char old_created[CREATED_AT_SIZE], just_created[CREATED_AT_SIZE];
+    format_utc(TEST_NOW - 480, old_created, sizeof(old_created));
+    format_utc(TEST_NOW, just_created, sizeof(just_created));
+
+    /* Device clock 3 minutes behind real time: an 8-minute-old session looks
+     * 300 seconds old and is still accepted. The future-skew check is not a
+     * substitute for SNTP synchronization when the clock is only slightly off. */
+    assert(single_session_doc_found("s-looks-fresh", old_created,
+                                    TEST_NOW - 180, NULL));
+    /* Device clock more than 60 seconds behind rejects a just-created session. */
+    assert(!single_session_doc_found("s-just-created", just_created,
+                                     TEST_NOW - 61, NULL));
+    assert(single_session_doc_found("s-just-created", just_created,
+                                    TEST_NOW - 60, NULL));
+    /* Clock near epoch 0 (before first SNTP sync) rejects real sessions. */
+    assert(!single_session_doc_found("s-unsynced", just_created, 0, NULL));
+}
+
 int main(void)
 {
     rotated_event_access_reissues_without_refresh();
@@ -857,6 +877,7 @@ int main(void)
     future_skew_and_invalid_timestamps_are_ignored();
     fractional_timestamps_choose_newest_and_filter_handled();
     handled_created_still_filters_fresh_sessions();
+    device_clock_skew_limitation_is_explicit();
     puts("cloud signaling token reissue, Firestore retry, and session freshness tests passed");
     return 0;
 }

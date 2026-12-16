@@ -36,9 +36,12 @@ static const char *TAG = "cloud";
  * Exactly 300 seconds is still acceptable; strictly older is ignored. */
 #define SESSION_MAX_AGE_SECONDS (5 * 60)
 /* The cloud task starts SNTP, so the wall clock can initially be unsynchronized.
- * Reject timestamps more than 60 seconds ahead of it; a device whose clock is
- * far behind then ignores all sessions until the clock is set instead of
- * accepting hours-old sessions as if they were new. */
+ * Reject timestamps more than 60 seconds ahead of it. This guard is effective
+ * while the device clock is far behind real time (for example still near epoch
+ * 0 before the first SNTP sync): real sessions then look more than 60 seconds
+ * in the future and are ignored. A clock that is only a few minutes behind can
+ * still make stale sessions look fresher than they are, and a clock more than
+ * 60 seconds behind rejects even new sessions until it is synchronized. */
 #define SESSION_FUTURE_SKEW_SECONDS 60
 
 /* Parsed RFC3339 UTC timestamp with nanosecond precision. */
