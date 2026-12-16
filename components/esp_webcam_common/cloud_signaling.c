@@ -37,9 +37,15 @@ static const char *TAG = "cloud";
 #define SESSION_MAX_AGE_SECONDS (5 * 60)
 /* The cloud task starts SNTP, so the wall clock can initially be unsynchronized.
  * Reject timestamps more than 60 seconds ahead of it; a device whose clock is
- * behind then ignores all sessions until the clock is set instead of accepting
- * hours-old sessions as if they were new. */
+ * far behind then ignores all sessions until the clock is set instead of
+ * accepting hours-old sessions as if they were new. */
 #define SESSION_FUTURE_SKEW_SECONDS 60
+
+/* Parsed RFC3339 UTC timestamp with nanosecond precision. */
+typedef struct {
+    int64_t seconds;
+    uint32_t nanos;
+} rfc3339_time_t;
 
 static void wipe(void *data, size_t size)
 {
@@ -128,11 +134,11 @@ static int64_t days_from_civil(int year, int month, int day)
 }
 
 /* Parses Firestore RFC3339 UTC timestamps: YYYY-MM-DDTHH:MM:SS[.fraction]Z.
- * Fractional seconds are validated but truncated; createdAt comparisons only
- * need second resolution. */
-static bool parse_rfc3339_utc(const char *text, int64_t *epoch_seconds)
+ * Fractional seconds are preserved to nanoseconds: 1-9 digits are accepted,
+ * shorter fractions are scaled, and longer fractions are rejected. */
+static bool parse_rfc3339_utc(const char *text, rfc3339_time_t *out)
 {
-    if (!text || !epoch_seconds) return false;
+    if (!text || !out) return false;
     int year, month, day, hour, minute, second;
     if (!parse_uint_digits(text, 4, &year) || text[4] != '-' ||
         !parse_uint_digits(text + 5, 2, &month) || text[7] != '-' ||
@@ -143,34 +149,63 @@ static bool parse_rfc3339_utc(const char *text, int64_t *epoch_seconds)
     if (year < 1970 || year > 9999 || month < 1 || month > 12 ||
         day < 1 || day > days_in_month(year, month) ||
         hour > 23 || minute > 59 || second > 59) return false;
+    uint32_t nanos = 0;
     size_t pos = 19;
     if (text[pos] == '.') {
         pos++;
-        if (text[pos] < '0' || text[pos] > '9') return false;
-        while (text[pos] >= '0' && text[pos] <= '9') pos++;
+        size_t digits = 0;
+        while (text[pos] >= '0' && text[pos] <= '9') {
+            if (digits >= 9) return false;
+            nanos = nanos * 10 + (uint32_t)(text[pos] - '0');
+            digits++;
+            pos++;
+        }
+        if (digits == 0) return false;
+        while (digits < 9) {
+            nanos *= 10;
+            digits++;
+        }
     }
     if (text[pos] != 'Z' || text[pos + 1] != '\0') return false;
     int64_t days = days_from_civil(year, month, day);
-    *epoch_seconds = days * 86400 + hour * 3600 + minute * 60 + second;
+    out->seconds = days * 86400 + hour * 3600 + minute * 60 + second;
+    out->nanos = nanos;
     return true;
 }
 
-static bool session_timestamp_is_fresh(int64_t created_epoch, int64_t now_epoch)
+static int compare_rfc3339_time(const rfc3339_time_t *a, const rfc3339_time_t *b)
 {
-    if (created_epoch > now_epoch + SESSION_FUTURE_SKEW_SECONDS) return false;
-    if (now_epoch - created_epoch > SESSION_MAX_AGE_SECONDS) return false;
+    if (a->seconds < b->seconds) return -1;
+    if (a->seconds > b->seconds) return 1;
+    if (a->nanos < b->nanos) return -1;
+    if (a->nanos > b->nanos) return 1;
+    return 0;
+}
+
+static bool session_timestamp_is_fresh(const rfc3339_time_t *created,
+                                      const rfc3339_time_t *now)
+{
+    /* Reject timestamps more than 60 seconds in the future (exactly 60s is valid). */
+    int64_t future_seconds = now->seconds + SESSION_FUTURE_SKEW_SECONDS;
+    if (created->seconds > future_seconds) return false;
+    if (created->seconds == future_seconds && created->nanos > now->nanos) return false;
+    /* Reject timestamps strictly older than 300 seconds (exactly 300s is valid). */
+    int64_t oldest_seconds = now->seconds - SESSION_MAX_AGE_SECONDS;
+    if (created->seconds < oldest_seconds) return false;
+    if (created->seconds == oldest_seconds && created->nanos < now->nanos) return false;
     return true;
 }
 
-static bool find_new_session(const char *body, const char *handled_created,
-                             int64_t now_epoch_seconds,
+static bool find_new_session(const char *body,
+                             const rfc3339_time_t *handled_created,
+                             const rfc3339_time_t *now,
                              char *session, size_t session_size,
-                             char *created, size_t created_size)
+                             rfc3339_time_t *created)
 {
     cJSON *root = cJSON_Parse(body);
     if (!root) return false;
     bool found = false;
-    char best_created[CREATED_AT_SIZE] = {0};
+    rfc3339_time_t best_created = {0};
     const cJSON *documents = cJSON_GetObjectItemCaseSensitive(root, "documents");
     const cJSON *document = NULL;
     cJSON_ArrayForEach(document, documents) {
@@ -178,17 +213,18 @@ static bool find_new_session(const char *body, const char *handled_created,
         const char *status = fs_string(fields, "status");
         const char *created_at = fs_timestamp(fields, "createdAt");
         if (!status || strcmp(status, "requested") || !created_at) continue;
-        int64_t created_epoch = 0;
-        if (!parse_rfc3339_utc(created_at, &created_epoch)) continue;
-        if (!session_timestamp_is_fresh(created_epoch, now_epoch_seconds)) continue;
-        if (handled_created && handled_created[0] && strcmp(created_at, handled_created) <= 0) continue;
-        if (best_created[0] && strcmp(created_at, best_created) <= 0) continue;
+        rfc3339_time_t created_time;
+        if (!parse_rfc3339_utc(created_at, &created_time)) continue;
+        if (!session_timestamp_is_fresh(&created_time, now)) continue;
+        if (handled_created &&
+            compare_rfc3339_time(&created_time, handled_created) <= 0) continue;
+        if (found && compare_rfc3339_time(&created_time, &best_created) <= 0) continue;
         char id[SESSION_ID_SIZE];
         if (!document_id(json_string(document, "name"), id, sizeof(id))) continue;
         if (strlen(id) >= session_size) continue;
         memcpy(session, id, strlen(id) + 1);
-        snprintf(created, created_size, "%s", created_at);
-        snprintf(best_created, sizeof(best_created), "%s", created_at);
+        *created = created_time;
+        best_created = created_time;
         found = true;
     }
     cJSON_Delete(root);
@@ -200,7 +236,7 @@ static bool find_offer(const char *body, char *sdp, size_t sdp_size)
     cJSON *root = cJSON_Parse(body);
     if (!root) return false;
     bool found = false;
-    char best_created[CREATED_AT_SIZE] = {0};
+    rfc3339_time_t best_created = {0};
     const cJSON *documents = cJSON_GetObjectItemCaseSensitive(root, "documents");
     const cJSON *document = NULL;
     cJSON_ArrayForEach(document, documents) {
@@ -209,6 +245,8 @@ static bool find_offer(const char *body, char *sdp, size_t sdp_size)
         if (!from || strcmp(from, "console")) continue;
         const char *created_at = fs_timestamp(fields, "createdAt");
         if (!created_at) continue;
+        rfc3339_time_t created_time;
+        if (!parse_rfc3339_utc(created_at, &created_time)) continue;
 
         const cJSON *payload = fs_map_fields(fields, "payload");
         const char *kind = fs_string(payload, "kind");
@@ -218,9 +256,9 @@ static bool find_offer(const char *body, char *sdp, size_t sdp_size)
         const char *sdp_value = fs_string(description, "sdp");
         if (!type || strcmp(type, "offer") || !sdp_value) continue;
         if (strlen(sdp_value) >= sdp_size) continue;
-        if (best_created[0] && strcmp(created_at, best_created) <= 0) continue;
+        if (found && compare_rfc3339_time(&created_time, &best_created) <= 0) continue;
         memcpy(sdp, sdp_value, strlen(sdp_value) + 1);
-        snprintf(best_created, sizeof(best_created), "%s", created_at);
+        best_created = created_time;
         found = true;
     }
     cJSON_Delete(root);
@@ -382,8 +420,10 @@ static void cloud_task(void *arg)
     device_auth_worker_initialize();
     ESP_LOGI(TAG, "cloud task started");
     char target[SESSION_ID_SIZE] = {0};
-    char target_created[CREATED_AT_SIZE] = {0};
-    char handled_created[CREATED_AT_SIZE] = {0};
+    rfc3339_time_t target_created = {0};
+    bool target_has_created = false;
+    rfc3339_time_t handled_created = {0};
+    bool handled_has_created = false;
     bool offer_submitted = false;
     bool answer_written = false;
     bool was_active = false;
@@ -403,10 +443,12 @@ static void cloud_task(void *arg)
             /* Never resume a previous identity's Firebase session or SDP after
              * reapproval. The peer task owns closing its own connection. */
             wipe(&session, sizeof(session));
-            if (target_created[0])
-                memcpy(handled_created, target_created, sizeof(handled_created));
+            if (target_has_created) {
+                handled_created = target_created;
+                handled_has_created = true;
+            }
             target[0] = 0;
-            target_created[0] = 0;
+            target_has_created = false;
             offer_submitted = false;
             answer_written = false;
             was_active = false;
@@ -445,10 +487,12 @@ static void cloud_task(void *arg)
         bool active = webrtc_video_active();
         if (was_active && !active) {
             ESP_LOGW(TAG, "peer closed; waiting for a new session");
-            if (target_created[0]) {
-                memcpy(handled_created, target_created, sizeof(handled_created));
+            if (target_has_created) {
+                handled_created = target_created;
+                handled_has_created = true;
             }
             target[0] = 0;
+            target_has_created = false;
             offer_submitted = false;
             answer_written = false;
             if (write_sdp) { wipe(write_sdp, strlen(write_sdp)); free(write_sdp); write_sdp = NULL; }
@@ -462,11 +506,13 @@ static void cloud_task(void *arg)
             if (firestore_list(settings, &session, path, "?pageSize=10",
                                http, CLOUD_HTTP_MAX, &status)) {
                 char id[SESSION_ID_SIZE];
-                char created[CREATED_AT_SIZE];
-                if (find_new_session(http, handled_created, (int64_t)time(NULL),
-                                     id, sizeof(id), created, sizeof(created))) {
+                rfc3339_time_t created = {0};
+                rfc3339_time_t now_time = {(int64_t)time(NULL), 0};
+                if (find_new_session(http, handled_has_created ? &handled_created : NULL,
+                                     &now_time, id, sizeof(id), &created)) {
                     memcpy(target, id, sizeof(target));
-                    memcpy(target_created, created, sizeof(target_created));
+                    target_created = created;
+                    target_has_created = true;
                     target_since = now;
                     offer_submitted = false;
                     answer_written = false;
@@ -523,10 +569,12 @@ static void cloud_task(void *arg)
 
         if (target[0] && !active && now - target_since > SESSION_GIVE_UP_MS) {
             ESP_LOGW(TAG, "session %s did not connect; ignoring it", target);
-            if (target_created[0]) {
-                memcpy(handled_created, target_created, sizeof(handled_created));
+            if (target_has_created) {
+                handled_created = target_created;
+                handled_has_created = true;
             }
             target[0] = 0;
+            target_has_created = false;
             offer_submitted = false;
             answer_written = false;
             if (write_sdp) { wipe(write_sdp, strlen(write_sdp)); free(write_sdp); write_sdp = NULL; }

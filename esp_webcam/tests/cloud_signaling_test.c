@@ -520,6 +520,30 @@ static void format_utc(int64_t epoch, char *out, size_t size)
     assert(written > 0 && (size_t)written < size);
 }
 
+static void format_utc_fraction(int64_t epoch, const char *fraction,
+                                char *out, size_t size)
+{
+    char base[CREATED_AT_SIZE];
+    format_utc(epoch, base, sizeof(base));
+    size_t length = strlen(base);
+    assert(length > 0 && base[length - 1] == 'Z');
+    int written = snprintf(out, size, "%.*s%s", (int)(length - 1), base, fraction);
+    assert(written > 0 && (size_t)written < size);
+}
+
+static rfc3339_time_t parse_ok(const char *text)
+{
+    rfc3339_time_t parsed = {0};
+    assert(parse_rfc3339_utc(text, &parsed));
+    return parsed;
+}
+
+static void assert_time(rfc3339_time_t actual, int64_t seconds, uint32_t nanos)
+{
+    assert(actual.seconds == seconds);
+    assert(actual.nanos == nanos);
+}
+
 static cJSON *make_documents_root(cJSON **documents_out)
 {
     cJSON *root = cJSON_CreateObject();
@@ -551,28 +575,64 @@ static void add_session_document(cJSON *documents, const char *id,
     cJSON_AddItemToArray(documents, document);
 }
 
-static bool find_session_in_root(cJSON *root, int64_t now, const char *handled,
+static bool find_session_in_root(cJSON *root, int64_t now_seconds,
+                                 const rfc3339_time_t *handled,
                                  char *session, size_t session_size,
-                                 char *created, size_t created_size)
+                                 rfc3339_time_t *created)
 {
     char *body = cJSON_PrintUnformatted(root);
     assert(body);
     cJSON_Delete(root);
-    bool found = find_new_session(body, handled, now, session, session_size,
-                                  created, created_size);
+    rfc3339_time_t now = {now_seconds, 0};
+    bool found = find_new_session(body, handled, &now, session, session_size,
+                                  created);
     free(body);
+    return found;
+}
+
+static bool single_session_doc_found(const char *id, const char *created_at,
+                                     int64_t now_seconds,
+                                     const rfc3339_time_t *handled)
+{
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    add_session_document(documents, id, "requested", created_at);
+    char session[SESSION_ID_SIZE] = {0};
+    rfc3339_time_t created = {0};
+    bool found = find_session_in_root(root, now_seconds, handled, session,
+                                      sizeof(session), &created);
+    if (found) assert(!strcmp(session, id));
     return found;
 }
 
 static void timestamp_parser_accepts_and_rejects(void)
 {
-    int64_t epoch = -1;
-    assert(parse_rfc3339_utc("1970-01-01T00:00:00Z", &epoch) && epoch == 0);
-    assert(parse_rfc3339_utc("2000-02-29T00:00:00Z", &epoch) && epoch == 951782400);
-    assert(parse_rfc3339_utc("2024-03-01T00:00:00.123456Z", &epoch) &&
-           epoch == 1709251200);
-    assert(parse_rfc3339_utc("2026-12-16T12:00:00Z", &epoch) &&
-           epoch == TEST_NOW);
+    rfc3339_time_t parsed = {0};
+    assert(parse_rfc3339_utc("1970-01-01T00:00:00Z", &parsed));
+    assert_time(parsed, 0, 0);
+    assert(parse_rfc3339_utc("2000-02-29T00:00:00Z", &parsed));
+    assert_time(parsed, 951782400, 0);
+    assert(parse_rfc3339_utc("2024-03-01T00:00:00.123456Z", &parsed));
+    assert_time(parsed, 1709251200, 123456000);
+    assert(parse_rfc3339_utc("2026-12-16T12:00:00Z", &parsed));
+    assert_time(parsed, TEST_NOW, 0);
+
+    const struct {
+        const char *text;
+        uint32_t nanos;
+    } fractions[] = {
+        {"2024-03-01T00:00:00.1Z", 100000000},
+        {"2024-03-01T00:00:00.12Z", 120000000},
+        {"2024-03-01T00:00:00.123Z", 123000000},
+        {"2024-03-01T00:00:00.12345678Z", 123456780},
+        {"2024-03-01T00:00:00.123456789Z", 123456789},
+        {"2024-03-01T00:00:00.000000001Z", 1},
+    };
+    for (size_t i = 0; i < sizeof(fractions) / sizeof(fractions[0]); i++) {
+        assert(parse_rfc3339_utc(fractions[i].text, &parsed));
+        assert_time(parsed, 1709251200, fractions[i].nanos);
+    }
+
     const char *const invalid[] = {
         "", "2026-12-16T12:00:00", "2026-12-16 12:00:00Z",
         "2026-13-01T00:00:00Z", "2026-00-01T00:00:00Z",
@@ -582,22 +642,23 @@ static void timestamp_parser_accepts_and_rejects(void)
         "2024-01-01T00:00:00.Z", "2024-01-01T00:00:00+00:00",
         "2024-01-01T00:00:00Zx", "1969-12-31T23:59:59Z",
         "2024-01-01T00:00:00.123456", "abcd-01-01T00:00:00Z",
-        "2024-01-01T00:00:00z",
+        "2024-01-01T00:00:00z", "2024-01-01T00:00:00.1234567890Z",
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
-        epoch = 123;
-        assert(!parse_rfc3339_utc(invalid[i], &epoch));
+        parsed.seconds = 123;
+        parsed.nanos = 456;
+        assert(!parse_rfc3339_utc(invalid[i], &parsed));
+        assert(!parse_rfc3339_utc(NULL, &parsed));
     }
 }
 
 static void fresh_requested_session_selects_newest(void)
 {
-    int64_t now = 0;
-    assert(parse_rfc3339_utc("2026-12-16T12:00:00Z", &now));
+    rfc3339_time_t now = parse_ok("2026-12-16T12:00:00Z");
     char older[CREATED_AT_SIZE], middle[CREATED_AT_SIZE], newest[CREATED_AT_SIZE];
-    format_utc(now - 120, older, sizeof(older));
-    format_utc(now - 60, middle, sizeof(middle));
-    format_utc(now - 10, newest, sizeof(newest));
+    format_utc(now.seconds - 120, older, sizeof(older));
+    format_utc(now.seconds - 60, middle, sizeof(middle));
+    format_utc(now.seconds - 10, newest, sizeof(newest));
     cJSON *documents = NULL;
     cJSON *root = make_documents_root(&documents);
     add_session_document(documents, "s-newest", "requested", newest);
@@ -605,11 +666,13 @@ static void fresh_requested_session_selects_newest(void)
     add_session_document(documents, "s-other-status", "accepted", newest);
     add_session_document(documents, "s-middle", "requested", middle);
     char session[SESSION_ID_SIZE] = {0};
-    char created[CREATED_AT_SIZE] = {0};
-    assert(find_session_in_root(root, now, NULL, session, sizeof(session),
-                                created, sizeof(created)));
+    rfc3339_time_t created = {0};
+    assert(find_session_in_root(root, now.seconds, NULL, session, sizeof(session),
+                                &created));
     assert(!strcmp(session, "s-newest"));
-    assert(!strcmp(created, newest));
+    assert(compare_rfc3339_time(&created, &(rfc3339_time_t){0}) > 0);
+    rfc3339_time_t expected = parse_ok(newest);
+    assert(compare_rfc3339_time(&created, &expected) == 0);
 }
 
 static void stale_requested_session_is_ignored(void)
@@ -622,19 +685,20 @@ static void stale_requested_session_is_ignored(void)
     add_session_document(documents, "s-stale", "requested", stale);
     add_session_document(documents, "s-fresh", "requested", fresh);
     char session[SESSION_ID_SIZE] = {0};
-    char created[CREATED_AT_SIZE] = {0};
+    rfc3339_time_t created = {0};
     assert(find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
-                                created, sizeof(created)));
+                                &created));
     assert(!strcmp(session, "s-fresh"));
-    assert(!strcmp(created, fresh));
+    rfc3339_time_t expected = parse_ok(fresh);
+    assert(compare_rfc3339_time(&created, &expected) == 0);
 
     documents = NULL;
     root = make_documents_root(&documents);
     add_session_document(documents, "s-stale-only", "requested", stale);
     session[0] = 0;
-    created[0] = 0;
+    created = (rfc3339_time_t){0};
     assert(!find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
-                                 created, sizeof(created)));
+                                 &created));
 }
 
 static void session_age_boundary_is_300_seconds(void)
@@ -642,23 +706,24 @@ static void session_age_boundary_is_300_seconds(void)
     char at_limit[CREATED_AT_SIZE], over_limit[CREATED_AT_SIZE];
     format_utc(TEST_NOW - 300, at_limit, sizeof(at_limit));
     format_utc(TEST_NOW - 301, over_limit, sizeof(over_limit));
+    assert(single_session_doc_found("s-300", at_limit, TEST_NOW, NULL));
+    assert(!single_session_doc_found("s-301", over_limit, TEST_NOW, NULL));
 
-    cJSON *documents = NULL;
-    cJSON *root = make_documents_root(&documents);
-    add_session_document(documents, "s-300", "requested", at_limit);
-    char session[SESSION_ID_SIZE] = {0};
-    char created[CREATED_AT_SIZE] = {0};
-    assert(find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
-                                created, sizeof(created)));
-    assert(!strcmp(session, "s-300"));
-
-    documents = NULL;
-    root = make_documents_root(&documents);
-    add_session_document(documents, "s-301", "requested", over_limit);
-    session[0] = 0;
-    created[0] = 0;
-    assert(!find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
-                                 created, sizeof(created)));
+    char exact_fraction[CREATED_AT_SIZE], just_under[CREATED_AT_SIZE];
+    char just_over[CREATED_AT_SIZE], over_by_two_nanos[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 300, ".000000000Z", exact_fraction,
+                        sizeof(exact_fraction));
+    format_utc_fraction(TEST_NOW - 300, ".000000001Z", just_under,
+                        sizeof(just_under));
+    format_utc_fraction(TEST_NOW - 301, ".999999999Z", just_over,
+                        sizeof(just_over));
+    format_utc_fraction(TEST_NOW - 301, ".999999998Z", over_by_two_nanos,
+                        sizeof(over_by_two_nanos));
+    assert(single_session_doc_found("s-300-exact", exact_fraction, TEST_NOW, NULL));
+    assert(single_session_doc_found("s-299-under", just_under, TEST_NOW, NULL));
+    assert(!single_session_doc_found("s-300-over", just_over, TEST_NOW, NULL));
+    assert(!single_session_doc_found("s-300-over-2", over_by_two_nanos,
+                                     TEST_NOW, NULL));
 }
 
 static void future_skew_and_invalid_timestamps_are_ignored(void)
@@ -668,65 +733,112 @@ static void future_skew_and_invalid_timestamps_are_ignored(void)
     format_utc(TEST_NOW + 60, within_skew, sizeof(within_skew));
     format_utc(TEST_NOW + 61, over_skew, sizeof(over_skew));
     format_utc(TEST_NOW + 86400, far_future, sizeof(far_future));
+    char exact_future[CREATED_AT_SIZE], over_future[CREATED_AT_SIZE];
+    char under_future[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW + 60, ".000000000Z", exact_future,
+                        sizeof(exact_future));
+    format_utc_fraction(TEST_NOW + 60, ".000000001Z", over_future,
+                        sizeof(over_future));
+    format_utc_fraction(TEST_NOW + 59, ".999999999Z", under_future,
+                        sizeof(under_future));
 
-    cJSON *documents = NULL;
-    cJSON *root = make_documents_root(&documents);
-    add_session_document(documents, "s-skew-60", "requested", within_skew);
-    char session[SESSION_ID_SIZE] = {0};
-    char created[CREATED_AT_SIZE] = {0};
-    assert(find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
-                                created, sizeof(created)));
-    assert(!strcmp(session, "s-skew-60"));
+    assert(single_session_doc_found("s-skew-60", within_skew, TEST_NOW, NULL));
+    assert(single_session_doc_found("s-skew-60-exact", exact_future, TEST_NOW, NULL));
+    assert(single_session_doc_found("s-skew-under", under_future, TEST_NOW, NULL));
+    assert(!single_session_doc_found("s-skew-60-over", over_future, TEST_NOW, NULL));
 
     const char *const rejected[] = {
         over_skew, far_future, "not-a-timestamp", "2026-12-16T12:00:00",
         "2026-02-29T12:00:00Z",
     };
     for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
-        documents = NULL;
-        root = make_documents_root(&documents);
-        add_session_document(documents, "s-rejected", "requested", rejected[i]);
-        session[0] = 0;
-        created[0] = 0;
-        assert(!find_session_in_root(root, TEST_NOW, NULL, session,
-                                     sizeof(session), created, sizeof(created)));
+        assert(!single_session_doc_found("s-rejected", rejected[i], TEST_NOW, NULL));
     }
 
     /* Clock still at 1970 (before SNTP sync): real sessions look far future. */
+    assert(!single_session_doc_found("s-future-for-unsynced",
+                                     "2026-12-16T12:00:00Z", 0, NULL));
+}
+
+static void fractional_timestamps_choose_newest_and_filter_handled(void)
+{
+    char three[CREATED_AT_SIZE], six[CREATED_AT_SIZE];
+    char eight[CREATED_AT_SIZE], nine[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 10, ".123Z", three, sizeof(three));
+    format_utc_fraction(TEST_NOW - 10, ".123456Z", six, sizeof(six));
+    format_utc_fraction(TEST_NOW - 10, ".12345678Z", eight, sizeof(eight));
+    format_utc_fraction(TEST_NOW - 10, ".123456789Z", nine, sizeof(nine));
+
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    add_session_document(documents, "s-three", "requested", three);
+    add_session_document(documents, "s-nine", "requested", nine);
+    add_session_document(documents, "s-six", "requested", six);
+    add_session_document(documents, "s-eight", "requested", eight);
+    char session[SESSION_ID_SIZE] = {0};
+    rfc3339_time_t created = {0};
+    assert(find_session_in_root(root, TEST_NOW, NULL, session, sizeof(session),
+                                &created));
+    assert(!strcmp(session, "s-nine"));
+    assert_time(created, TEST_NOW - 10, 123456789);
+
+    char handled_text[CREATED_AT_SIZE], older[CREATED_AT_SIZE];
+    char same[CREATED_AT_SIZE], newer[CREATED_AT_SIZE];
+    format_utc_fraction(TEST_NOW - 100, ".123456000Z", handled_text,
+                        sizeof(handled_text));
+    format_utc_fraction(TEST_NOW - 100, ".123455999Z", older, sizeof(older));
+    format_utc_fraction(TEST_NOW - 100, ".123456000Z", same, sizeof(same));
+    format_utc_fraction(TEST_NOW - 100, ".123456001Z", newer, sizeof(newer));
+    rfc3339_time_t handled = parse_ok(handled_text);
+
     documents = NULL;
     root = make_documents_root(&documents);
-    add_session_document(documents, "s-future-for-unsynced", "requested",
-                         "2026-12-16T12:00:00Z");
+    add_session_document(documents, "s-older", "requested", older);
+    add_session_document(documents, "s-same", "requested", same);
+    add_session_document(documents, "s-newer", "requested", newer);
     session[0] = 0;
-    created[0] = 0;
-    assert(!find_session_in_root(root, 0, NULL, session, sizeof(session),
-                                 created, sizeof(created)));
+    created = (rfc3339_time_t){0};
+    assert(find_session_in_root(root, TEST_NOW, &handled, session, sizeof(session),
+                                &created));
+    assert(!strcmp(session, "s-newer"));
+    assert_time(created, TEST_NOW - 100, 123456001);
+
+    documents = NULL;
+    root = make_documents_root(&documents);
+    add_session_document(documents, "s-older-only", "requested", older);
+    add_session_document(documents, "s-same-only", "requested", same);
+    session[0] = 0;
+    created = (rfc3339_time_t){0};
+    assert(!find_session_in_root(root, TEST_NOW, &handled, session,
+                                 sizeof(session), &created));
 }
 
 static void handled_created_still_filters_fresh_sessions(void)
 {
-    char handled[CREATED_AT_SIZE], newer[CREATED_AT_SIZE];
-    format_utc(TEST_NOW - 200, handled, sizeof(handled));
+    char handled_text[CREATED_AT_SIZE], newer[CREATED_AT_SIZE];
+    format_utc(TEST_NOW - 200, handled_text, sizeof(handled_text));
     format_utc(TEST_NOW - 150, newer, sizeof(newer));
+    rfc3339_time_t handled = parse_ok(handled_text);
 
     cJSON *documents = NULL;
     cJSON *root = make_documents_root(&documents);
-    add_session_document(documents, "s-handled", "requested", handled);
+    add_session_document(documents, "s-handled", "requested", handled_text);
     add_session_document(documents, "s-newer", "requested", newer);
     char session[SESSION_ID_SIZE] = {0};
-    char created[CREATED_AT_SIZE] = {0};
-    assert(find_session_in_root(root, TEST_NOW, handled, session, sizeof(session),
-                                created, sizeof(created)));
+    rfc3339_time_t created = {0};
+    assert(find_session_in_root(root, TEST_NOW, &handled, session, sizeof(session),
+                                &created));
     assert(!strcmp(session, "s-newer"));
-    assert(!strcmp(created, newer));
+    rfc3339_time_t expected = parse_ok(newer);
+    assert(compare_rfc3339_time(&created, &expected) == 0);
 
     documents = NULL;
     root = make_documents_root(&documents);
-    add_session_document(documents, "s-handled-only", "requested", handled);
+    add_session_document(documents, "s-handled-only", "requested", handled_text);
     session[0] = 0;
-    created[0] = 0;
-    assert(!find_session_in_root(root, TEST_NOW, handled, session, sizeof(session),
-                                 created, sizeof(created)));
+    created = (rfc3339_time_t){0};
+    assert(!find_session_in_root(root, TEST_NOW, &handled, session, sizeof(session),
+                                 &created));
 }
 
 int main(void)
@@ -743,6 +855,7 @@ int main(void)
     stale_requested_session_is_ignored();
     session_age_boundary_is_300_seconds();
     future_skew_and_invalid_timestamps_are_ignored();
+    fractional_timestamps_choose_newest_and_filter_handled();
     handled_created_still_filters_fresh_sessions();
     puts("cloud signaling token reissue, Firestore retry, and session freshness tests passed");
     return 0;

@@ -87,12 +87,17 @@ tenants/{tenantId}/events/{eventId}/edgeDevices/{edgeDeviceId}/sessions/{session
 - ESP は `sessions` を `?pageSize=10` で読み、`status == "requested"` を探す
   - `createdAt`（Firestore の RFC3339 UTC タイムスタンプ）が現在より5分（300秒）を
     超えて古いセッションは、閉じた観測ページの残骸とみなして無視する。
-    ちょうど300秒は有効、301秒以上を無視する
+    小数秒も含めて比較し、ちょうど300秒（例: `300.000000000` 秒）は有効、
+    300秒を1ナノ秒でも超えたら無視する
   - 端末の時計が SNTP で未同期の間に古いセッションを拾わないよう、`createdAt` が
-    端末の現在時刻より60秒を超えて未来のセッションも無視する
+    端末の現在時刻より60秒を超えて未来のセッションも無視する。
+    ちょうど60秒は有効、60秒を1ナノ秒でも超えたら無視する
+  - `createdAt` は小数秒をナノ秒精度で解釈する（Firestore の 0/3/6/9 桁に加え、
+    1〜9 桁はゼロ埋めして解釈し、10 桁以上は不正として扱う）
   - `createdAt` が解釈できないセッションは新しいセッションとして採用しない
-  - 処理済みの最新 `createdAt` 以前のセッションは従来どおり無視する
-  - 新しさの選択は、有効な新鮮なセッションの中から最新の `createdAt` を選ぶ
+  - 処理済みの最新 `createdAt` 以前のセッションは、パース済み時刻の比較で従来どおり無視する
+  - 新しさの選択は、有効な新鮮なセッションの中からパース済みの最新 `createdAt` を選ぶ
+    （小数桁が混在する文字列の辞書順には依存しない）
 - ESP は `signals` を `?pageSize=20` で読み、`from == "console"` の description/offer を探す
 - ESP は answer を `from: "edge"` で書く
   - `createdAt` は `batchWrite` の `updateTransforms` で `REQUEST_TIME` を設定する
