@@ -28,9 +28,10 @@ static const char *TAG = "cloud";
 #define CREATED_AT_SIZE 40
 #define CLOUD_STACK_SIZE 40960
 #define CLOUD_HTTP_MAX (32 * 1024)
-/* List sessions in bounded pages (a 32 KiB HTTP buffer per response) and stop
- * as soon as a fresh candidate is found, so more than 10 stale session
- * documents cannot hide a fresh one behind the first page. */
+/* List sessions in bounded pages (a 32 KiB HTTP buffer per response, reused
+ * page by page) and scan up to SESSION_MAX_PAGES pages so more than 10 stale
+ * session documents cannot hide a fresh one behind the first page. The newest
+ * fresh candidate across all scanned pages wins. */
 #define SESSION_PAGE_SIZE 40
 #define SESSION_MAX_PAGES 5
 #define PAGE_TOKEN_SIZE 256
@@ -502,6 +503,8 @@ static bool fetch_new_session(const cloud_settings_t *settings,
     char path[320];
     snprintf(path, sizeof(path), "%s/sessions", base);
     char page_token[PAGE_TOKEN_SIZE] = {0};
+    bool found = false;
+    rfc3339_time_t best_created = {0};
     for (int page = 0; page < SESSION_MAX_PAGES; page++) {
         char query[1024];
         int written;
@@ -521,13 +524,26 @@ static bool fetch_new_session(const cloud_settings_t *settings,
         if (!firestore_list_recovering(settings, session, path, query,
                                        http, http_size, &status, now_ms,
                                        auth_recovery_blocked_until))
-            return false;
-        if (find_new_session(http, handled_created, now_time, session_id,
-                             session_id_size, created))
-            return true;
-        if (!json_next_page_token(http, page_token, sizeof(page_token))) return false;
+            break;
+        char candidate[SESSION_ID_SIZE];
+        rfc3339_time_t candidate_created = {0};
+        bool have_candidate = find_new_session(http, handled_created, now_time,
+                                               candidate, sizeof(candidate),
+                                               &candidate_created);
+        if (have_candidate && strlen(candidate) < session_id_size &&
+            (!found ||
+             compare_rfc3339_time(&candidate_created, &best_created) > 0)) {
+            memcpy(session_id, candidate, strlen(candidate) + 1);
+            best_created = candidate_created;
+            *created = candidate_created;
+            found = true;
+        }
+        char next_token[PAGE_TOKEN_SIZE];
+        if (!json_next_page_token(http, next_token, sizeof(next_token))) break;
+        if (page_token[0] && !strcmp(next_token, page_token)) break;
+        memcpy(page_token, next_token, strlen(next_token) + 1);
     }
-    return false;
+    return found;
 }
 
 static void start_sntp(void)
