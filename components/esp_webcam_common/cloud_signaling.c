@@ -28,6 +28,12 @@ static const char *TAG = "cloud";
 #define CREATED_AT_SIZE 40
 #define CLOUD_STACK_SIZE 40960
 #define CLOUD_HTTP_MAX (32 * 1024)
+/* List sessions in bounded pages (a 32 KiB HTTP buffer per response) and stop
+ * as soon as a fresh candidate is found, so more than 10 stale session
+ * documents cannot hide a fresh one behind the first page. */
+#define SESSION_PAGE_SIZE 40
+#define SESSION_MAX_PAGES 5
+#define PAGE_TOKEN_SIZE 256
 #define SESSION_POLL_MS 1000
 #define SIGNAL_POLL_MS 300
 #define ANSWER_POLL_MS 100
@@ -443,6 +449,83 @@ static bool firestore_list(const cloud_settings_t *settings, firebase_session_t 
                                      status, 0, NULL);
 }
 
+static bool encode_query_value(const char *value, char *out, size_t out_size)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    if (!value || !out || out_size == 0) return false;
+    size_t used = 0;
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        bool safe = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                    (*p >= '0' && *p <= '9') || *p == '-' || *p == '.' ||
+                    *p == '_' || *p == '~';
+        if (safe) {
+            if (used + 1 >= out_size) return false;
+            out[used++] = (char)*p;
+        } else {
+            if (used + 3 >= out_size) return false;
+            out[used++] = '%';
+            out[used++] = hex[*p >> 4];
+            out[used++] = hex[*p & 0xF];
+        }
+    }
+    out[used] = '\0';
+    return true;
+}
+
+static bool json_next_page_token(const char *body, char *out, size_t size)
+{
+    cJSON *root = cJSON_Parse(body);
+    if (!root) return false;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "nextPageToken");
+    bool ok = cJSON_IsString(item) && item->valuestring && item->valuestring[0] &&
+              strlen(item->valuestring) < size;
+    if (ok) memcpy(out, item->valuestring, strlen(item->valuestring) + 1);
+    cJSON_Delete(root);
+    return ok;
+}
+
+static bool fetch_new_session(const cloud_settings_t *settings,
+                              firebase_session_t *session,
+                              const char *base,
+                              char *http, size_t http_size,
+                              const rfc3339_time_t *handled_created,
+                              const rfc3339_time_t *now_time,
+                              char *session_id, size_t session_id_size,
+                              rfc3339_time_t *created,
+                              int64_t now_ms,
+                              int64_t *auth_recovery_blocked_until)
+{
+    char path[320];
+    snprintf(path, sizeof(path), "%s/sessions", base);
+    char page_token[PAGE_TOKEN_SIZE] = {0};
+    for (int page = 0; page < SESSION_MAX_PAGES; page++) {
+        char query[1024];
+        int written;
+        if (page_token[0]) {
+            char encoded[PAGE_TOKEN_SIZE * 3];
+            if (!encode_query_value(page_token, encoded, sizeof(encoded))) break;
+            written = snprintf(query, sizeof(query),
+                               "?pageSize=%d&pageToken=%s",
+                               SESSION_PAGE_SIZE, encoded);
+            if (written < 0 || (size_t)written >= sizeof(query)) break;
+        } else {
+            written = snprintf(query, sizeof(query), "?pageSize=%d",
+                               SESSION_PAGE_SIZE);
+            if (written < 0 || (size_t)written >= sizeof(query)) return false;
+        }
+        int status = 0;
+        if (!firestore_list_recovering(settings, session, path, query,
+                                       http, http_size, &status, now_ms,
+                                       auth_recovery_blocked_until))
+            return false;
+        if (find_new_session(http, handled_created, now_time, session_id,
+                             session_id_size, created))
+            return true;
+        if (!json_next_page_token(http, page_token, sizeof(page_token))) return false;
+    }
+    return false;
+}
+
 static void start_sntp(void)
 {
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
@@ -563,26 +646,20 @@ static void cloud_task(void *arg)
         state.was_active = active;
 
         if (!state.target[0] && now >= state.next_session_poll) {
-            char path[320];
-            snprintf(path, sizeof(path), "%s/sessions", base);
-            int status = 0;
-            if (firestore_list_recovering(settings, &session, path, "?pageSize=10",
-                                          http, CLOUD_HTTP_MAX, &status, now,
-                                          &auth_recovery_blocked_until)) {
-                char id[SESSION_ID_SIZE];
-                rfc3339_time_t created = {0};
-                rfc3339_time_t now_time = {(int64_t)time(NULL), 0};
-                if (find_new_session(http,
-                                     state.handled_has_created ? &state.handled_created : NULL,
-                                     &now_time, id, sizeof(id), &created)) {
-                    memcpy(state.target, id, sizeof(state.target));
-                    state.target_created = created;
-                    state.target_has_created = true;
-                    state.target_since = now;
-                    state.offer_submitted = false;
-                    state.answer_written = false;
-                    ESP_LOGI(TAG, "session %s requested", state.target);
-                }
+            char id[SESSION_ID_SIZE];
+            rfc3339_time_t created = {0};
+            rfc3339_time_t now_time = {(int64_t)time(NULL), 0};
+            if (fetch_new_session(settings, &session, base, http, CLOUD_HTTP_MAX,
+                                  state.handled_has_created ? &state.handled_created : NULL,
+                                  &now_time, id, sizeof(id), &created, now,
+                                  &auth_recovery_blocked_until)) {
+                memcpy(state.target, id, sizeof(state.target));
+                state.target_created = created;
+                state.target_has_created = true;
+                state.target_since = now;
+                state.offer_submitted = false;
+                state.answer_written = false;
+                ESP_LOGI(TAG, "session %s requested", state.target);
             }
             state.next_session_poll = now + SESSION_POLL_MS;
         }

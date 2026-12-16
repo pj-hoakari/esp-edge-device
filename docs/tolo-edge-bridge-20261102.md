@@ -84,7 +84,12 @@ tenants/{tenantId}/events/{eventId}/edgeDevices/{edgeDeviceId}/sessions/{session
 ```
 
 - セッションは観測ページ（console）が BFF 経由の `RequestConnection` で作る
-- ESP は `sessions` を `?pageSize=10` で読み、`status == "requested"` を探す
+- ESP は `sessions` を `?pageSize=40` で読み、`status == "requested"` を探す
+  - 新鮮な `requested` セッションが見つからない場合は、応答の `nextPageToken` を
+    URL エンコードして `?pageSize=40&pageToken=...` で最大 5 ページ（最大 200 文書）まで
+    辿る。古い文書が 10 件以上残っていても新しいセッションを見落としにくくしつつ、
+    応答は 1 ページずつ 32 KiB バッファに収め、ページ数も有界にする。
+    いずれかのページで新鮮な候補が見つかった時点でページングを止める
   - `createdAt`（Firestore の RFC3339 UTC タイムスタンプ）が現在より5分（300秒）を
     超えて古いセッションは、閉じた観測ページの残骸とみなして無視する。
     小数秒も含めて比較し、ちょうど300秒（例: `300.000000000` 秒）は有効、

@@ -26,8 +26,9 @@ typedef enum {
 } fake_call_t;
 
 #define CALL_MAX 32
-#define LIST_RECORD_MAX 2
+#define LIST_RECORD_MAX 8
 #define BATCH_BODY_MAX 8192
+#define LIST_BODY_MAX 4096
 
 static fake_call_t recorded_calls[CALL_MAX];
 static size_t recorded_call_count;
@@ -49,6 +50,9 @@ static int list_count;
 static char list_paths[LIST_RECORD_MAX][320];
 static char list_queries[LIST_RECORD_MAX][64];
 static char list_id_tokens[LIST_RECORD_MAX][FIREBASE_TOKEN_SIZE];
+static char list_bodies[LIST_RECORD_MAX][LIST_BODY_MAX];
+static int list_body_count;
+static int list_body_read_index;
 static int batch_failures;
 static int batch_fail_status;
 static int batch_count;
@@ -84,6 +88,9 @@ static void reset_fakes(void)
     memset(list_paths, 0, sizeof(list_paths));
     memset(list_queries, 0, sizeof(list_queries));
     memset(list_id_tokens, 0, sizeof(list_id_tokens));
+    memset(list_bodies, 0, sizeof(list_bodies));
+    list_body_count = 0;
+    list_body_read_index = 0;
     batch_failures = 0;
     batch_fail_status = 0;
     batch_count = 0;
@@ -191,7 +198,14 @@ bool firebase_firestore_list(const cloud_settings_t *settings,
         if (status) *status = list_fail_status;
         return false;
     }
-    if (out && out_size) snprintf(out, out_size, "%s", "{\"documents\":[]}");
+    if (out && out_size) {
+        if (list_body_read_index < list_body_count) {
+            snprintf(out, out_size, "%s", list_bodies[list_body_read_index]);
+        } else {
+            snprintf(out, out_size, "%s", "{\"documents\":[]}");
+        }
+    }
+    list_body_read_index++;
     if (status) *status = 200;
     return true;
 }
@@ -937,6 +951,93 @@ static void device_clock_skew_limitation_is_explicit(void)
     assert(!single_session_doc_found("s-unsynced", just_created, 0, NULL));
 }
 
+static void queue_list_body(const char *body)
+{
+    assert(list_body_count < LIST_RECORD_MAX);
+    int written = snprintf(list_bodies[list_body_count], sizeof(list_bodies[0]),
+                           "%s", body);
+    assert(written > 0 && (size_t)written < sizeof(list_bodies[0]));
+    list_body_count++;
+}
+
+static void queue_sessions_page(const char *next_page_token, const char *id,
+                                const char *created_at)
+{
+    cJSON *documents = NULL;
+    cJSON *root = make_documents_root(&documents);
+    if (id) add_session_document(documents, id, "requested", created_at);
+    if (next_page_token)
+        cJSON_AddStringToObject(root, "nextPageToken", next_page_token);
+    char *body = cJSON_PrintUnformatted(root);
+    assert(body);
+    queue_list_body(body);
+    free(body);
+    cJSON_Delete(root);
+}
+
+static void session_poll_paginates_bounded_until_fresh(void)
+{
+    const char *base =
+        "tenants/tenant-1/events/event-1/edgeDevices/0123456789abcdef";
+    char stale[CREATED_AT_SIZE], fresh[CREATED_AT_SIZE];
+    format_utc(TEST_NOW - 3600, stale, sizeof(stale));
+    format_utc(TEST_NOW - 10, fresh, sizeof(fresh));
+    char response[LIST_BODY_MAX];
+
+    reset_fakes();
+    cloud_settings_t settings;
+    make_settings(&settings);
+    firebase_session_t session;
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    rfc3339_time_t now_time = {TEST_NOW, 0};
+    char id[SESSION_ID_SIZE] = {0};
+    rfc3339_time_t created = {0};
+    int64_t blocked = 0;
+
+    queue_sessions_page("tok/1+abc==", "s-stale", stale);
+    queue_sessions_page(NULL, "s-fresh", fresh);
+    assert(fetch_new_session(&settings, &session, base, response,
+                             sizeof(response), NULL, &now_time, id, sizeof(id),
+                             &created, TEST_NOW, &blocked));
+    assert(!strcmp(id, "s-fresh"));
+    assert_time(created, TEST_NOW - 10, 0);
+    assert(list_count == 2);
+    assert(!strcmp(list_paths[0],
+                   "tenants/tenant-1/events/event-1/edgeDevices/0123456789abcdef/sessions"));
+    assert(!strcmp(list_queries[0], "?pageSize=40"));
+    assert(!strcmp(list_queries[1],
+                   "?pageSize=40&pageToken=tok%2F1%2Babc%3D%3D"));
+
+    /* A fresh candidate in the first page stops pagination immediately. */
+    reset_fakes();
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    queue_sessions_page("unused-token", "s-first", fresh);
+    id[0] = 0;
+    created = (rfc3339_time_t){0};
+    assert(fetch_new_session(&settings, &session, base, response,
+                             sizeof(response), NULL, &now_time, id, sizeof(id),
+                             &created, TEST_NOW, &blocked));
+    assert(!strcmp(id, "s-first"));
+    assert(list_count == 1);
+
+    /* Only SESSION_MAX_PAGES pages are read when every page is stale. */
+    reset_fakes();
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    for (int page = 0; page < SESSION_MAX_PAGES; page++) {
+        char token[32];
+        snprintf(token, sizeof(token), "next-%d", page);
+        queue_sessions_page(token, "s-stale", stale);
+    }
+    queue_sessions_page(NULL, "s-too-deep", fresh);
+    id[0] = 0;
+    created = (rfc3339_time_t){0};
+    assert(!fetch_new_session(&settings, &session, base, response,
+                              sizeof(response), NULL, &now_time, id, sizeof(id),
+                              &created, TEST_NOW, &blocked));
+    assert(!id[0]);
+    assert(list_count == SESSION_MAX_PAGES);
+}
+
 static void discarding_target_resets_state_and_remembers_timestamp(void)
 {
     cloud_signaling_state_t state = {0};
@@ -999,6 +1100,7 @@ int main(void)
     future_skew_and_invalid_timestamps_are_ignored();
     fractional_timestamps_choose_newest_and_filter_handled();
     handled_created_still_filters_fresh_sessions();
+    session_poll_paginates_bounded_until_fresh();
     discarding_target_resets_state_and_remembers_timestamp();
     device_clock_skew_limitation_is_explicit();
     puts("cloud signaling token reissue, Firestore retry, and session freshness tests passed");
