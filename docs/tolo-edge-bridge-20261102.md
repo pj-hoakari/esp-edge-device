@@ -108,6 +108,15 @@ tenants/{tenantId}/events/{eventId}/edgeDevices/{edgeDeviceId}/sessions/{session
 - ESP は answer を `from: "edge"` で書く
   - `createdAt` は `batchWrite` の `updateTransforms` で `REQUEST_TIME` を設定する
   - ルールが `createdAt == request.time` を要求するため
+- ESP は `sessions` 読み取り・`signals` 読み取り・answer 書き込みで 401/403 を受けた場合、
+  トークンを再発行して同じ操作を 1 回だけ再試行する（期限切れトークンの通常復旧）
+  - 再試行後も 401/403 のときは、対象セッションが削除済み・権限なしとみなし、
+    `signals` や answer を叩き続けない。対象セッションを破棄して
+    offer/answer 状態と待機中の answer SDP をクリアし、その `createdAt` を
+    処理済みとして記録したうえで、次ループで `sessions` を即再取得し、
+    より新しい新鮮なセッションがあれば切り替える
+  - 同じ認証失敗ウィンドウでのトークン再発行は 5 秒間抑止し、300ms ごとの
+    `signals` ポーリングや 100ms ごとの answer 書き込みで再発行を連打しない
 - 観測ページは `from: "console"` で offer を書く（既存の `serverTimestamp()`）
 - ICE は non-trickle。観測ページは gathering complete まで待って offer を 1 回だけ書く
 - ESP は answer に自分の候補を含める。`jpeg` DataChannel は接続後に ESP が作る

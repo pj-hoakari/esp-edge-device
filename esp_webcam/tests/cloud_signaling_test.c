@@ -507,6 +507,82 @@ static void write_answer_retries_the_same_request(void)
     assert_logs_hide_tokens();
 }
 
+static void auth_recovery_cooldown_suppresses_repeated_reissue(void)
+{
+    reset_fakes();
+    cloud_settings_t settings;
+    make_settings(&settings);
+    firebase_session_t session;
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    list_failures = 10;
+    list_fail_status = 403;
+    char body[512] = {0};
+    int status = 0;
+    int64_t blocked_until = 0;
+
+    assert(!firestore_list_recovering(&settings, &session, "sessions", "?pageSize=10",
+                                      body, sizeof(body), &status, 1000,
+                                      &blocked_until));
+    assert(status == 403);
+    assert(blocked_until == 1000 + AUTH_RECOVERY_COOLDOWN_MS);
+    assert(list_count == 2);
+    assert(issue_count == 1);
+    assert(sign_in_count == 1);
+
+    status = 0;
+    assert(!firestore_list_recovering(&settings, &session, "sessions", "?pageSize=10",
+                                      body, sizeof(body), &status, 2000,
+                                      &blocked_until));
+    assert(status == 403);
+    assert(list_count == 3);
+    assert(issue_count == 1);
+    assert(sign_in_count == 1);
+    assert(blocked_until == 1000 + AUTH_RECOVERY_COOLDOWN_MS);
+
+    status = 0;
+    assert(!firestore_list_recovering(&settings, &session, "sessions", "?pageSize=10",
+                                      body, sizeof(body), &status,
+                                      1000 + AUTH_RECOVERY_COOLDOWN_MS,
+                                      &blocked_until));
+    assert(status == 403);
+    assert(list_count == 5);
+    assert(issue_count == 2);
+    assert(sign_in_count == 2);
+    assert(blocked_until == 1000 + AUTH_RECOVERY_COOLDOWN_MS * 2);
+    assert_logs_hide_tokens();
+}
+
+static void write_answer_auth_cooldown_suppresses_repeated_reissue(void)
+{
+    reset_fakes();
+    cloud_settings_t settings;
+    make_settings(&settings);
+    firebase_session_t session;
+    make_session(&settings, &session, (int64_t)time(NULL) + 3600);
+    batch_failures = 10;
+    batch_fail_status = 401;
+    int status = 0;
+    int64_t blocked_until = 0;
+
+    assert(!write_answer_recovering(&settings, &session, "session-1", "v=0\r\nsdp",
+                                    &status, 1000, &blocked_until));
+    assert(status == 401);
+    assert(blocked_until == 1000 + AUTH_RECOVERY_COOLDOWN_MS);
+    assert(batch_count == 2);
+    assert(issue_count == 1);
+    assert(sign_in_count == 1);
+
+    status = 0;
+    assert(!write_answer_recovering(&settings, &session, "session-1", "v=0\r\nsdp",
+                                    &status, 2000, &blocked_until));
+    assert(status == 401);
+    assert(batch_count == 3);
+    assert(issue_count == 1);
+    assert(sign_in_count == 1);
+    assert(blocked_until == 1000 + AUTH_RECOVERY_COOLDOWN_MS);
+    assert_logs_hide_tokens();
+}
+
 static const int64_t TEST_NOW = 1797422400; /* 2026-12-16T12:00:00Z */
 
 static void format_utc(int64_t epoch, char *out, size_t size)
@@ -861,6 +937,50 @@ static void device_clock_skew_limitation_is_explicit(void)
     assert(!single_session_doc_found("s-unsynced", just_created, 0, NULL));
 }
 
+static void discarding_target_resets_state_and_remembers_timestamp(void)
+{
+    cloud_signaling_state_t state = {0};
+    snprintf(state.target, sizeof(state.target), "%s", "s-old");
+    state.target_created = (rfc3339_time_t){TEST_NOW - 20, 123456789};
+    state.target_has_created = true;
+    state.handled_created = (rfc3339_time_t){TEST_NOW - 100, 5};
+    state.handled_has_created = true;
+    state.offer_submitted = true;
+    state.answer_written = true;
+    state.was_active = true;
+    snprintf(state.write_session, sizeof(state.write_session), "%s", "s-old");
+    state.target_since = 55;
+    state.next_session_poll = 1000;
+    state.next_signal_poll = 1200;
+    state.next_answer_poll = 1300;
+    state.write_sdp = malloc(8);
+    assert(state.write_sdp);
+    snprintf(state.write_sdp, 8, "%s", "v=0sdp");
+
+    discard_target(&state, true);
+    assert(!state.target[0]);
+    assert(!state.target_has_created);
+    assert(!state.offer_submitted);
+    assert(!state.answer_written);
+    assert(!state.was_active);
+    assert(state.write_sdp == NULL);
+    assert(!state.write_session[0]);
+    assert(state.target_since == 0);
+    assert(state.next_session_poll == 0);
+    assert(state.next_signal_poll == 0);
+    assert(state.next_answer_poll == 0);
+    assert(state.handled_has_created);
+    assert_time(state.handled_created, TEST_NOW - 20, 123456789);
+
+    /* remember_handled=false keeps the previous watermark. */
+    snprintf(state.target, sizeof(state.target), "%s", "s-other");
+    state.target_created = (rfc3339_time_t){TEST_NOW - 5, 0};
+    state.target_has_created = true;
+    discard_target(&state, false);
+    assert(!state.target[0]);
+    assert_time(state.handled_created, TEST_NOW - 20, 123456789);
+}
+
 int main(void)
 {
     rotated_event_access_reissues_without_refresh();
@@ -869,7 +989,9 @@ int main(void)
     firestore_auth_failure_reissues_and_retries(401);
     firestore_auth_failure_reissues_and_retries(403);
     firestore_auth_failure_retries_only_once();
+    auth_recovery_cooldown_suppresses_repeated_reissue();
     write_answer_retries_the_same_request();
+    write_answer_auth_cooldown_suppresses_repeated_reissue();
     timestamp_parser_accepts_and_rejects();
     fresh_requested_session_selects_newest();
     stale_requested_session_is_ignored();
@@ -877,6 +999,7 @@ int main(void)
     future_skew_and_invalid_timestamps_are_ignored();
     fractional_timestamps_choose_newest_and_filter_handled();
     handled_created_still_filters_fresh_sessions();
+    discarding_target_resets_state_and_remembers_timestamp();
     device_clock_skew_limitation_is_explicit();
     puts("cloud signaling token reissue, Firestore retry, and session freshness tests passed");
     return 0;

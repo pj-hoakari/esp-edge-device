@@ -32,6 +32,10 @@ static const char *TAG = "cloud";
 #define SIGNAL_POLL_MS 300
 #define ANSWER_POLL_MS 100
 #define SESSION_GIVE_UP_MS 30000
+/* After a Firestore auth recovery still returns 401/403 (for example because a
+ * target session was deleted and the new rules deny its signals), wait before
+ * reissuing another Firebase token so polling does not hammer the IdP. */
+#define AUTH_RECOVERY_COOLDOWN_MS 5000
 /* Sessions older than 5 minutes are left over from closed observation pages.
  * Exactly 300 seconds is still acceptable; strictly older is ignored. */
 #define SESSION_MAX_AGE_SECONDS (5 * 60)
@@ -337,9 +341,11 @@ static bool recover_firestore_session(const cloud_settings_t *settings,
     return ensure_session(settings, session);
 }
 
-static bool write_answer(const cloud_settings_t *settings,
-                         firebase_session_t *session,
-                         const char *session_id, const char *sdp, int *status)
+static bool write_answer_recovering(const cloud_settings_t *settings,
+                                    firebase_session_t *session,
+                                    const char *session_id, const char *sdp,
+                                    int *status, int64_t now_ms,
+                                    int64_t *recovery_blocked_until)
 {
     char signal_id[33];
     snprintf(signal_id, sizeof(signal_id), "%08" PRIx32 "%08" PRIx32 "%08" PRIx32,
@@ -379,23 +385,62 @@ static bool write_answer(const cloud_settings_t *settings,
     if (!body) return false;
     bool ok = firebase_firestore_batch_write(settings, session, body, status);
     if (!ok && cloud_firestore_auth_failed(*status) &&
-        recover_firestore_session(settings, session)) {
-        ok = firebase_firestore_batch_write(settings, session, body, status);
+        (!recovery_blocked_until || now_ms >= *recovery_blocked_until)) {
+        if (recover_firestore_session(settings, session)) {
+            ok = firebase_firestore_batch_write(settings, session, body, status);
+            if (recovery_blocked_until) {
+                if (ok) *recovery_blocked_until = 0;
+                else if (cloud_firestore_auth_failed(*status))
+                    *recovery_blocked_until = now_ms + AUTH_RECOVERY_COOLDOWN_MS;
+            }
+        } else if (recovery_blocked_until) {
+            *recovery_blocked_until = now_ms + AUTH_RECOVERY_COOLDOWN_MS;
+        }
     }
     wipe(body, strlen(body));
     free(body);
     return ok;
 }
 
+static bool write_answer(const cloud_settings_t *settings,
+                         firebase_session_t *session,
+                         const char *session_id, const char *sdp, int *status)
+{
+    return write_answer_recovering(settings, session, session_id, sdp, status,
+                                   0, NULL);
+}
+
+static bool firestore_list_recovering(const cloud_settings_t *settings,
+                                      firebase_session_t *session,
+                                      const char *path, const char *query,
+                                      char *out, size_t out_size, int *status,
+                                      int64_t now_ms,
+                                      int64_t *recovery_blocked_until)
+{
+    if (firebase_firestore_list(settings, session, path, query, out, out_size, status))
+        return true;
+    if (!cloud_firestore_auth_failed(*status)) return false;
+    if (recovery_blocked_until && now_ms < *recovery_blocked_until) return false;
+    if (!recover_firestore_session(settings, session)) {
+        if (recovery_blocked_until)
+            *recovery_blocked_until = now_ms + AUTH_RECOVERY_COOLDOWN_MS;
+        return false;
+    }
+    if (firebase_firestore_list(settings, session, path, query, out, out_size, status)) {
+        if (recovery_blocked_until) *recovery_blocked_until = 0;
+        return true;
+    }
+    if (recovery_blocked_until && cloud_firestore_auth_failed(*status))
+        *recovery_blocked_until = now_ms + AUTH_RECOVERY_COOLDOWN_MS;
+    return false;
+}
+
 static bool firestore_list(const cloud_settings_t *settings, firebase_session_t *session,
                            const char *path, const char *query, char *out,
                            size_t out_size, int *status)
 {
-    if (firebase_firestore_list(settings, session, path, query, out, out_size, status))
-        return true;
-    if (!cloud_firestore_auth_failed(*status) ||
-        !recover_firestore_session(settings, session)) return false;
-    return firebase_firestore_list(settings, session, path, query, out, out_size, status);
+    return firestore_list_recovering(settings, session, path, query, out, out_size,
+                                     status, 0, NULL);
 }
 
 static void start_sntp(void)
@@ -403,6 +448,50 @@ static void start_sntp(void)
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
     esp_sntp_init();
+}
+
+typedef struct {
+    char target[SESSION_ID_SIZE];
+    rfc3339_time_t target_created;
+    bool target_has_created;
+    rfc3339_time_t handled_created;
+    bool handled_has_created;
+    bool offer_submitted;
+    bool answer_written;
+    bool was_active;
+    char *write_sdp;
+    char write_session[SESSION_ID_SIZE];
+    int64_t target_since;
+    int64_t next_session_poll;
+    int64_t next_signal_poll;
+    int64_t next_answer_poll;
+} cloud_signaling_state_t;
+
+/* Forgets the current target session, its offer/answer flags and any pending
+ * answer SDP. The parsed createdAt becomes the handled watermark so the same
+ * session is not selected again, and next_session_poll is cleared so a fresh
+ * session is picked up on the next loop iteration. */
+static void discard_target(cloud_signaling_state_t *state, bool remember_handled)
+{
+    if (remember_handled && state->target[0] && state->target_has_created) {
+        state->handled_created = state->target_created;
+        state->handled_has_created = true;
+    }
+    state->target[0] = 0;
+    state->target_has_created = false;
+    state->offer_submitted = false;
+    state->answer_written = false;
+    state->was_active = false;
+    state->write_session[0] = 0;
+    state->target_since = 0;
+    state->next_session_poll = 0;
+    state->next_signal_poll = 0;
+    state->next_answer_poll = 0;
+    if (state->write_sdp) {
+        wipe(state->write_sdp, strlen(state->write_sdp));
+        free(state->write_sdp);
+        state->write_sdp = NULL;
+    }
 }
 
 static void cloud_task(void *arg)
@@ -422,20 +511,8 @@ static void cloud_task(void *arg)
 
     device_auth_worker_initialize();
     ESP_LOGI(TAG, "cloud task started");
-    char target[SESSION_ID_SIZE] = {0};
-    rfc3339_time_t target_created = {0};
-    bool target_has_created = false;
-    rfc3339_time_t handled_created = {0};
-    bool handled_has_created = false;
-    bool offer_submitted = false;
-    bool answer_written = false;
-    bool was_active = false;
-    char *write_sdp = NULL;
-    char write_session[SESSION_ID_SIZE] = {0};
-    int64_t target_since = 0;
-    int64_t next_session_poll = 0;
-    int64_t next_signal_poll = 0;
-    int64_t next_answer_poll = 0;
+    cloud_signaling_state_t state = {0};
+    int64_t auth_recovery_blocked_until = 0;
 
     start_sntp();
     bool reported_reapproval = false;
@@ -446,16 +523,7 @@ static void cloud_task(void *arg)
             /* Never resume a previous identity's Firebase session or SDP after
              * reapproval. The peer task owns closing its own connection. */
             wipe(&session, sizeof(session));
-            if (target_has_created) {
-                handled_created = target_created;
-                handled_has_created = true;
-            }
-            target[0] = 0;
-            target_has_created = false;
-            offer_submitted = false;
-            answer_written = false;
-            was_active = false;
-            if (write_sdp) { wipe(write_sdp, strlen(write_sdp)); free(write_sdp); write_sdp = NULL; }
+            discard_target(&state, true);
 
             if (settings->authorization_state == CLOUD_AUTH_REAPPROVAL_REQUIRED) {
                 if (!reported_reapproval) {
@@ -488,99 +556,101 @@ static void cloud_task(void *arg)
 
         int64_t now = esp_timer_get_time() / 1000;
         bool active = webrtc_video_active();
-        if (was_active && !active) {
+        if (state.was_active && !active) {
             ESP_LOGW(TAG, "peer closed; waiting for a new session");
-            if (target_has_created) {
-                handled_created = target_created;
-                handled_has_created = true;
-            }
-            target[0] = 0;
-            target_has_created = false;
-            offer_submitted = false;
-            answer_written = false;
-            if (write_sdp) { wipe(write_sdp, strlen(write_sdp)); free(write_sdp); write_sdp = NULL; }
+            discard_target(&state, true);
         }
-        was_active = active;
+        state.was_active = active;
 
-        if (!target[0] && now >= next_session_poll) {
+        if (!state.target[0] && now >= state.next_session_poll) {
             char path[320];
             snprintf(path, sizeof(path), "%s/sessions", base);
             int status = 0;
-            if (firestore_list(settings, &session, path, "?pageSize=10",
-                               http, CLOUD_HTTP_MAX, &status)) {
+            if (firestore_list_recovering(settings, &session, path, "?pageSize=10",
+                                          http, CLOUD_HTTP_MAX, &status, now,
+                                          &auth_recovery_blocked_until)) {
                 char id[SESSION_ID_SIZE];
                 rfc3339_time_t created = {0};
                 rfc3339_time_t now_time = {(int64_t)time(NULL), 0};
-                if (find_new_session(http, handled_has_created ? &handled_created : NULL,
+                if (find_new_session(http,
+                                     state.handled_has_created ? &state.handled_created : NULL,
                                      &now_time, id, sizeof(id), &created)) {
-                    memcpy(target, id, sizeof(target));
-                    target_created = created;
-                    target_has_created = true;
-                    target_since = now;
-                    offer_submitted = false;
-                    answer_written = false;
-                    ESP_LOGI(TAG, "session %s requested", target);
+                    memcpy(state.target, id, sizeof(state.target));
+                    state.target_created = created;
+                    state.target_has_created = true;
+                    state.target_since = now;
+                    state.offer_submitted = false;
+                    state.answer_written = false;
+                    ESP_LOGI(TAG, "session %s requested", state.target);
                 }
             }
-            next_session_poll = now + SESSION_POLL_MS;
+            state.next_session_poll = now + SESSION_POLL_MS;
         }
 
-        if (target[0] && !offer_submitted && !active && now >= next_signal_poll) {
+        if (state.target[0] && !state.offer_submitted && !active &&
+            now >= state.next_signal_poll) {
             char path[384];
-            snprintf(path, sizeof(path), "%s/sessions/%s/signals", base, target);
+            snprintf(path, sizeof(path), "%s/sessions/%s/signals", base, state.target);
             int status = 0;
-            if (firestore_list(settings, &session, path, "?pageSize=20",
-                               http, CLOUD_HTTP_MAX, &status)) {
+            if (firestore_list_recovering(settings, &session, path, "?pageSize=20",
+                                          http, CLOUD_HTTP_MAX, &status, now,
+                                          &auth_recovery_blocked_until)) {
                 offer_sdp[0] = 0;
                 if (find_offer(http, offer_sdp, CLOUD_HTTP_MAX)) {
-                    if (webrtc_submit_offer(offer_sdp, target)) {
-                        offer_submitted = true;
-                        ESP_LOGI(TAG, "offer %s submitted (%u bytes)", target,
+                    if (webrtc_submit_offer(offer_sdp, state.target)) {
+                        state.offer_submitted = true;
+                        ESP_LOGI(TAG, "offer %s submitted (%u bytes)", state.target,
                                  (unsigned)strlen(offer_sdp));
                     }
                 }
                 wipe(offer_sdp, CLOUD_HTTP_MAX);
+            } else if (cloud_firestore_auth_failed(status)) {
+                ESP_LOGW(TAG, "signals for session %s rejected (HTTP %d); discarding target",
+                         state.target, status);
+                discard_target(&state, true);
             }
-            next_signal_poll = now + SIGNAL_POLL_MS;
+            state.next_signal_poll = now + SIGNAL_POLL_MS;
         }
 
-        if (target[0] && offer_submitted && !answer_written && !write_sdp && now >= next_answer_poll) {
-            if (webrtc_take_answer(&write_sdp, write_session, sizeof(write_session))) {
-                ESP_LOGI(TAG, "answer %s received from peer", write_session);
+        if (state.target[0] && state.offer_submitted && !state.answer_written &&
+            !state.write_sdp && now >= state.next_answer_poll) {
+            if (webrtc_take_answer(&state.write_sdp, state.write_session,
+                                   sizeof(state.write_session))) {
+                ESP_LOGI(TAG, "answer %s received from peer", state.write_session);
             }
-            next_answer_poll = now + ANSWER_POLL_MS;
+            state.next_answer_poll = now + ANSWER_POLL_MS;
         }
 
-        if (target[0] && write_sdp && !answer_written && now >= next_answer_poll) {
-            if (!strcmp(write_session, target)) {
+        if (state.target[0] && state.write_sdp && !state.answer_written &&
+            now >= state.next_answer_poll) {
+            if (!strcmp(state.write_session, state.target)) {
                 int status = 0;
-                if (write_answer(settings, &session, target, write_sdp, &status)) {
-                    answer_written = true;
-                    ESP_LOGI(TAG, "answer %s written (%u bytes)", target,
-                             (unsigned)strlen(write_sdp));
-                    wipe(write_sdp, strlen(write_sdp));
-                    free(write_sdp);
-                    write_sdp = NULL;
+                if (write_answer_recovering(settings, &session, state.target,
+                                            state.write_sdp, &status, now,
+                                            &auth_recovery_blocked_until)) {
+                    state.answer_written = true;
+                    ESP_LOGI(TAG, "answer %s written (%u bytes)", state.target,
+                             (unsigned)strlen(state.write_sdp));
+                    wipe(state.write_sdp, strlen(state.write_sdp));
+                    free(state.write_sdp);
+                    state.write_sdp = NULL;
+                } else if (cloud_firestore_auth_failed(status)) {
+                    ESP_LOGW(TAG,
+                             "answer for session %s rejected (HTTP %d); discarding target",
+                             state.target, status);
+                    discard_target(&state, true);
                 }
             } else {
-                wipe(write_sdp, strlen(write_sdp));
-                free(write_sdp);
-                write_sdp = NULL;
+                wipe(state.write_sdp, strlen(state.write_sdp));
+                free(state.write_sdp);
+                state.write_sdp = NULL;
             }
-            next_answer_poll = now + ANSWER_POLL_MS;
+            state.next_answer_poll = now + ANSWER_POLL_MS;
         }
 
-        if (target[0] && !active && now - target_since > SESSION_GIVE_UP_MS) {
-            ESP_LOGW(TAG, "session %s did not connect; ignoring it", target);
-            if (target_has_created) {
-                handled_created = target_created;
-                handled_has_created = true;
-            }
-            target[0] = 0;
-            target_has_created = false;
-            offer_submitted = false;
-            answer_written = false;
-            if (write_sdp) { wipe(write_sdp, strlen(write_sdp)); free(write_sdp); write_sdp = NULL; }
+        if (state.target[0] && !active && now - state.target_since > SESSION_GIVE_UP_MS) {
+            ESP_LOGW(TAG, "session %s did not connect; ignoring it", state.target);
+            discard_target(&state, true);
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));
