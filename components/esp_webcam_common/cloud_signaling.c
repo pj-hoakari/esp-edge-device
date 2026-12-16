@@ -28,10 +28,37 @@ static const char *TAG = "cloud";
 #define CREATED_AT_SIZE 40
 #define CLOUD_STACK_SIZE 40960
 #define CLOUD_HTTP_MAX (32 * 1024)
+/* List sessions in bounded pages (a 32 KiB HTTP buffer per response) and stop
+ * as soon as a fresh candidate is found, so more than 10 stale session
+ * documents cannot hide a fresh one behind the first page. */
+#define SESSION_PAGE_SIZE 40
+#define SESSION_MAX_PAGES 5
+#define PAGE_TOKEN_SIZE 256
 #define SESSION_POLL_MS 1000
 #define SIGNAL_POLL_MS 300
 #define ANSWER_POLL_MS 100
 #define SESSION_GIVE_UP_MS 30000
+/* After a Firestore auth recovery still returns 401/403 (for example because a
+ * target session was deleted and the new rules deny its signals), wait before
+ * reissuing another Firebase token so polling does not hammer the IdP. */
+#define AUTH_RECOVERY_COOLDOWN_MS 5000
+/* Sessions older than 5 minutes are left over from closed observation pages.
+ * Exactly 300 seconds is still acceptable; strictly older is ignored. */
+#define SESSION_MAX_AGE_SECONDS (5 * 60)
+/* The cloud task starts SNTP, so the wall clock can initially be unsynchronized.
+ * Reject timestamps more than 60 seconds ahead of it. This guard is effective
+ * while the device clock is far behind real time (for example still near epoch
+ * 0 before the first SNTP sync): real sessions then look more than 60 seconds
+ * in the future and are ignored. A clock that is only a few minutes behind can
+ * still make stale sessions look fresher than they are, and a clock more than
+ * 60 seconds behind rejects even new sessions until it is synchronized. */
+#define SESSION_FUTURE_SKEW_SECONDS 60
+
+/* Parsed RFC3339 UTC timestamp with nanosecond precision. */
+typedef struct {
+    int64_t seconds;
+    uint32_t nanos;
+} rfc3339_time_t;
 
 static void wipe(void *data, size_t size)
 {
@@ -83,14 +110,115 @@ static bool document_id(const char *name, char *out, size_t size)
     return true;
 }
 
-static bool find_new_session(const char *body, const char *handled_created,
+static bool parse_uint_digits(const char *text, int count, int *out)
+{
+    int value = 0;
+    for (int i = 0; i < count; i++) {
+        if (text[i] < '0' || text[i] > '9') return false;
+        value = value * 10 + (text[i] - '0');
+    }
+    *out = value;
+    return true;
+}
+
+static bool is_leap_year(int year)
+{
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+static int days_in_month(int year, int month)
+{
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2 && is_leap_year(year)) return 29;
+    return days[month - 1];
+}
+
+/* Days since 1970-01-01 for a proleptic Gregorian date (civil-from-days
+ * inverse, no dependency on timegm/strptime). */
+static int64_t days_from_civil(int year, int month, int day)
+{
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = (unsigned)(year - era * 400);
+    const unsigned doy =
+        (153 * (unsigned)(month + (month > 2 ? -3 : 9)) + 2) / 5 + (unsigned)day - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+/* Parses Firestore RFC3339 UTC timestamps: YYYY-MM-DDTHH:MM:SS[.fraction]Z.
+ * Fractional seconds are preserved to nanoseconds: 1-9 digits are accepted,
+ * shorter fractions are scaled, and longer fractions are rejected. */
+static bool parse_rfc3339_utc(const char *text, rfc3339_time_t *out)
+{
+    if (!text || !out) return false;
+    int year, month, day, hour, minute, second;
+    if (!parse_uint_digits(text, 4, &year) || text[4] != '-' ||
+        !parse_uint_digits(text + 5, 2, &month) || text[7] != '-' ||
+        !parse_uint_digits(text + 8, 2, &day) || text[10] != 'T' ||
+        !parse_uint_digits(text + 11, 2, &hour) || text[13] != ':' ||
+        !parse_uint_digits(text + 14, 2, &minute) || text[16] != ':' ||
+        !parse_uint_digits(text + 17, 2, &second)) return false;
+    if (year < 1970 || year > 9999 || month < 1 || month > 12 ||
+        day < 1 || day > days_in_month(year, month) ||
+        hour > 23 || minute > 59 || second > 59) return false;
+    uint32_t nanos = 0;
+    size_t pos = 19;
+    if (text[pos] == '.') {
+        pos++;
+        size_t digits = 0;
+        while (text[pos] >= '0' && text[pos] <= '9') {
+            if (digits >= 9) return false;
+            nanos = nanos * 10 + (uint32_t)(text[pos] - '0');
+            digits++;
+            pos++;
+        }
+        if (digits == 0) return false;
+        while (digits < 9) {
+            nanos *= 10;
+            digits++;
+        }
+    }
+    if (text[pos] != 'Z' || text[pos + 1] != '\0') return false;
+    int64_t days = days_from_civil(year, month, day);
+    out->seconds = days * 86400 + hour * 3600 + minute * 60 + second;
+    out->nanos = nanos;
+    return true;
+}
+
+static int compare_rfc3339_time(const rfc3339_time_t *a, const rfc3339_time_t *b)
+{
+    if (a->seconds < b->seconds) return -1;
+    if (a->seconds > b->seconds) return 1;
+    if (a->nanos < b->nanos) return -1;
+    if (a->nanos > b->nanos) return 1;
+    return 0;
+}
+
+static bool session_timestamp_is_fresh(const rfc3339_time_t *created,
+                                      const rfc3339_time_t *now)
+{
+    /* Reject timestamps more than 60 seconds in the future (exactly 60s is valid). */
+    int64_t future_seconds = now->seconds + SESSION_FUTURE_SKEW_SECONDS;
+    if (created->seconds > future_seconds) return false;
+    if (created->seconds == future_seconds && created->nanos > now->nanos) return false;
+    /* Reject timestamps strictly older than 300 seconds (exactly 300s is valid). */
+    int64_t oldest_seconds = now->seconds - SESSION_MAX_AGE_SECONDS;
+    if (created->seconds < oldest_seconds) return false;
+    if (created->seconds == oldest_seconds && created->nanos < now->nanos) return false;
+    return true;
+}
+
+static bool find_new_session(const char *body,
+                             const rfc3339_time_t *handled_created,
+                             const rfc3339_time_t *now,
                              char *session, size_t session_size,
-                             char *created, size_t created_size)
+                             rfc3339_time_t *created)
 {
     cJSON *root = cJSON_Parse(body);
     if (!root) return false;
     bool found = false;
-    char best_created[CREATED_AT_SIZE] = {0};
+    rfc3339_time_t best_created = {0};
     const cJSON *documents = cJSON_GetObjectItemCaseSensitive(root, "documents");
     const cJSON *document = NULL;
     cJSON_ArrayForEach(document, documents) {
@@ -98,14 +226,18 @@ static bool find_new_session(const char *body, const char *handled_created,
         const char *status = fs_string(fields, "status");
         const char *created_at = fs_timestamp(fields, "createdAt");
         if (!status || strcmp(status, "requested") || !created_at) continue;
-        if (handled_created && handled_created[0] && strcmp(created_at, handled_created) <= 0) continue;
-        if (best_created[0] && strcmp(created_at, best_created) <= 0) continue;
+        rfc3339_time_t created_time;
+        if (!parse_rfc3339_utc(created_at, &created_time)) continue;
+        if (!session_timestamp_is_fresh(&created_time, now)) continue;
+        if (handled_created &&
+            compare_rfc3339_time(&created_time, handled_created) <= 0) continue;
+        if (found && compare_rfc3339_time(&created_time, &best_created) <= 0) continue;
         char id[SESSION_ID_SIZE];
         if (!document_id(json_string(document, "name"), id, sizeof(id))) continue;
         if (strlen(id) >= session_size) continue;
         memcpy(session, id, strlen(id) + 1);
-        snprintf(created, created_size, "%s", created_at);
-        snprintf(best_created, sizeof(best_created), "%s", created_at);
+        *created = created_time;
+        best_created = created_time;
         found = true;
     }
     cJSON_Delete(root);
@@ -117,7 +249,7 @@ static bool find_offer(const char *body, char *sdp, size_t sdp_size)
     cJSON *root = cJSON_Parse(body);
     if (!root) return false;
     bool found = false;
-    char best_created[CREATED_AT_SIZE] = {0};
+    rfc3339_time_t best_created = {0};
     const cJSON *documents = cJSON_GetObjectItemCaseSensitive(root, "documents");
     const cJSON *document = NULL;
     cJSON_ArrayForEach(document, documents) {
@@ -126,6 +258,8 @@ static bool find_offer(const char *body, char *sdp, size_t sdp_size)
         if (!from || strcmp(from, "console")) continue;
         const char *created_at = fs_timestamp(fields, "createdAt");
         if (!created_at) continue;
+        rfc3339_time_t created_time;
+        if (!parse_rfc3339_utc(created_at, &created_time)) continue;
 
         const cJSON *payload = fs_map_fields(fields, "payload");
         const char *kind = fs_string(payload, "kind");
@@ -135,9 +269,9 @@ static bool find_offer(const char *body, char *sdp, size_t sdp_size)
         const char *sdp_value = fs_string(description, "sdp");
         if (!type || strcmp(type, "offer") || !sdp_value) continue;
         if (strlen(sdp_value) >= sdp_size) continue;
-        if (best_created[0] && strcmp(created_at, best_created) <= 0) continue;
+        if (found && compare_rfc3339_time(&created_time, &best_created) <= 0) continue;
         memcpy(sdp, sdp_value, strlen(sdp_value) + 1);
-        snprintf(best_created, sizeof(best_created), "%s", created_at);
+        best_created = created_time;
         found = true;
     }
     cJSON_Delete(root);
@@ -213,9 +347,11 @@ static bool recover_firestore_session(const cloud_settings_t *settings,
     return ensure_session(settings, session);
 }
 
-static bool write_answer(const cloud_settings_t *settings,
-                         firebase_session_t *session,
-                         const char *session_id, const char *sdp, int *status)
+static bool write_answer_recovering(const cloud_settings_t *settings,
+                                    firebase_session_t *session,
+                                    const char *session_id, const char *sdp,
+                                    int *status, int64_t now_ms,
+                                    int64_t *recovery_blocked_until)
 {
     char signal_id[33];
     snprintf(signal_id, sizeof(signal_id), "%08" PRIx32 "%08" PRIx32 "%08" PRIx32,
@@ -255,23 +391,139 @@ static bool write_answer(const cloud_settings_t *settings,
     if (!body) return false;
     bool ok = firebase_firestore_batch_write(settings, session, body, status);
     if (!ok && cloud_firestore_auth_failed(*status) &&
-        recover_firestore_session(settings, session)) {
-        ok = firebase_firestore_batch_write(settings, session, body, status);
+        (!recovery_blocked_until || now_ms >= *recovery_blocked_until)) {
+        if (recover_firestore_session(settings, session)) {
+            ok = firebase_firestore_batch_write(settings, session, body, status);
+            if (recovery_blocked_until) {
+                if (ok) *recovery_blocked_until = 0;
+                else if (cloud_firestore_auth_failed(*status))
+                    *recovery_blocked_until = now_ms + AUTH_RECOVERY_COOLDOWN_MS;
+            }
+        } else if (recovery_blocked_until) {
+            *recovery_blocked_until = now_ms + AUTH_RECOVERY_COOLDOWN_MS;
+        }
     }
     wipe(body, strlen(body));
     free(body);
     return ok;
 }
 
+static bool write_answer(const cloud_settings_t *settings,
+                         firebase_session_t *session,
+                         const char *session_id, const char *sdp, int *status)
+{
+    return write_answer_recovering(settings, session, session_id, sdp, status,
+                                   0, NULL);
+}
+
+static bool firestore_list_recovering(const cloud_settings_t *settings,
+                                      firebase_session_t *session,
+                                      const char *path, const char *query,
+                                      char *out, size_t out_size, int *status,
+                                      int64_t now_ms,
+                                      int64_t *recovery_blocked_until)
+{
+    if (firebase_firestore_list(settings, session, path, query, out, out_size, status))
+        return true;
+    if (!cloud_firestore_auth_failed(*status)) return false;
+    if (recovery_blocked_until && now_ms < *recovery_blocked_until) return false;
+    if (!recover_firestore_session(settings, session)) {
+        if (recovery_blocked_until)
+            *recovery_blocked_until = now_ms + AUTH_RECOVERY_COOLDOWN_MS;
+        return false;
+    }
+    if (firebase_firestore_list(settings, session, path, query, out, out_size, status)) {
+        if (recovery_blocked_until) *recovery_blocked_until = 0;
+        return true;
+    }
+    if (recovery_blocked_until && cloud_firestore_auth_failed(*status))
+        *recovery_blocked_until = now_ms + AUTH_RECOVERY_COOLDOWN_MS;
+    return false;
+}
+
 static bool firestore_list(const cloud_settings_t *settings, firebase_session_t *session,
                            const char *path, const char *query, char *out,
                            size_t out_size, int *status)
 {
-    if (firebase_firestore_list(settings, session, path, query, out, out_size, status))
-        return true;
-    if (!cloud_firestore_auth_failed(*status) ||
-        !recover_firestore_session(settings, session)) return false;
-    return firebase_firestore_list(settings, session, path, query, out, out_size, status);
+    return firestore_list_recovering(settings, session, path, query, out, out_size,
+                                     status, 0, NULL);
+}
+
+static bool encode_query_value(const char *value, char *out, size_t out_size)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    if (!value || !out || out_size == 0) return false;
+    size_t used = 0;
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        bool safe = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                    (*p >= '0' && *p <= '9') || *p == '-' || *p == '.' ||
+                    *p == '_' || *p == '~';
+        if (safe) {
+            if (used + 1 >= out_size) return false;
+            out[used++] = (char)*p;
+        } else {
+            if (used + 3 >= out_size) return false;
+            out[used++] = '%';
+            out[used++] = hex[*p >> 4];
+            out[used++] = hex[*p & 0xF];
+        }
+    }
+    out[used] = '\0';
+    return true;
+}
+
+static bool json_next_page_token(const char *body, char *out, size_t size)
+{
+    cJSON *root = cJSON_Parse(body);
+    if (!root) return false;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "nextPageToken");
+    bool ok = cJSON_IsString(item) && item->valuestring && item->valuestring[0] &&
+              strlen(item->valuestring) < size;
+    if (ok) memcpy(out, item->valuestring, strlen(item->valuestring) + 1);
+    cJSON_Delete(root);
+    return ok;
+}
+
+static bool fetch_new_session(const cloud_settings_t *settings,
+                              firebase_session_t *session,
+                              const char *base,
+                              char *http, size_t http_size,
+                              const rfc3339_time_t *handled_created,
+                              const rfc3339_time_t *now_time,
+                              char *session_id, size_t session_id_size,
+                              rfc3339_time_t *created,
+                              int64_t now_ms,
+                              int64_t *auth_recovery_blocked_until)
+{
+    char path[320];
+    snprintf(path, sizeof(path), "%s/sessions", base);
+    char page_token[PAGE_TOKEN_SIZE] = {0};
+    for (int page = 0; page < SESSION_MAX_PAGES; page++) {
+        char query[1024];
+        int written;
+        if (page_token[0]) {
+            char encoded[PAGE_TOKEN_SIZE * 3];
+            if (!encode_query_value(page_token, encoded, sizeof(encoded))) break;
+            written = snprintf(query, sizeof(query),
+                               "?pageSize=%d&pageToken=%s",
+                               SESSION_PAGE_SIZE, encoded);
+            if (written < 0 || (size_t)written >= sizeof(query)) break;
+        } else {
+            written = snprintf(query, sizeof(query), "?pageSize=%d",
+                               SESSION_PAGE_SIZE);
+            if (written < 0 || (size_t)written >= sizeof(query)) return false;
+        }
+        int status = 0;
+        if (!firestore_list_recovering(settings, session, path, query,
+                                       http, http_size, &status, now_ms,
+                                       auth_recovery_blocked_until))
+            return false;
+        if (find_new_session(http, handled_created, now_time, session_id,
+                             session_id_size, created))
+            return true;
+        if (!json_next_page_token(http, page_token, sizeof(page_token))) return false;
+    }
+    return false;
 }
 
 static void start_sntp(void)
@@ -279,6 +531,50 @@ static void start_sntp(void)
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
     esp_sntp_init();
+}
+
+typedef struct {
+    char target[SESSION_ID_SIZE];
+    rfc3339_time_t target_created;
+    bool target_has_created;
+    rfc3339_time_t handled_created;
+    bool handled_has_created;
+    bool offer_submitted;
+    bool answer_written;
+    bool was_active;
+    char *write_sdp;
+    char write_session[SESSION_ID_SIZE];
+    int64_t target_since;
+    int64_t next_session_poll;
+    int64_t next_signal_poll;
+    int64_t next_answer_poll;
+} cloud_signaling_state_t;
+
+/* Forgets the current target session, its offer/answer flags and any pending
+ * answer SDP. The parsed createdAt becomes the handled watermark so the same
+ * session is not selected again, and next_session_poll is cleared so a fresh
+ * session is picked up on the next loop iteration. */
+static void discard_target(cloud_signaling_state_t *state, bool remember_handled)
+{
+    if (remember_handled && state->target[0] && state->target_has_created) {
+        state->handled_created = state->target_created;
+        state->handled_has_created = true;
+    }
+    state->target[0] = 0;
+    state->target_has_created = false;
+    state->offer_submitted = false;
+    state->answer_written = false;
+    state->was_active = false;
+    state->write_session[0] = 0;
+    state->target_since = 0;
+    state->next_session_poll = 0;
+    state->next_signal_poll = 0;
+    state->next_answer_poll = 0;
+    if (state->write_sdp) {
+        wipe(state->write_sdp, strlen(state->write_sdp));
+        free(state->write_sdp);
+        state->write_sdp = NULL;
+    }
 }
 
 static void cloud_task(void *arg)
@@ -298,18 +594,8 @@ static void cloud_task(void *arg)
 
     device_auth_worker_initialize();
     ESP_LOGI(TAG, "cloud task started");
-    char target[SESSION_ID_SIZE] = {0};
-    char target_created[CREATED_AT_SIZE] = {0};
-    char handled_created[CREATED_AT_SIZE] = {0};
-    bool offer_submitted = false;
-    bool answer_written = false;
-    bool was_active = false;
-    char *write_sdp = NULL;
-    char write_session[SESSION_ID_SIZE] = {0};
-    int64_t target_since = 0;
-    int64_t next_session_poll = 0;
-    int64_t next_signal_poll = 0;
-    int64_t next_answer_poll = 0;
+    cloud_signaling_state_t state = {0};
+    int64_t auth_recovery_blocked_until = 0;
 
     start_sntp();
     bool reported_reapproval = false;
@@ -320,14 +606,7 @@ static void cloud_task(void *arg)
             /* Never resume a previous identity's Firebase session or SDP after
              * reapproval. The peer task owns closing its own connection. */
             wipe(&session, sizeof(session));
-            if (target_created[0])
-                memcpy(handled_created, target_created, sizeof(handled_created));
-            target[0] = 0;
-            target_created[0] = 0;
-            offer_submitted = false;
-            answer_written = false;
-            was_active = false;
-            if (write_sdp) { wipe(write_sdp, strlen(write_sdp)); free(write_sdp); write_sdp = NULL; }
+            discard_target(&state, true);
 
             if (settings->authorization_state == CLOUD_AUTH_REAPPROVAL_REQUIRED) {
                 if (!reported_reapproval) {
@@ -360,93 +639,95 @@ static void cloud_task(void *arg)
 
         int64_t now = esp_timer_get_time() / 1000;
         bool active = webrtc_video_active();
-        if (was_active && !active) {
+        if (state.was_active && !active) {
             ESP_LOGW(TAG, "peer closed; waiting for a new session");
-            if (target_created[0]) {
-                memcpy(handled_created, target_created, sizeof(handled_created));
-            }
-            target[0] = 0;
-            offer_submitted = false;
-            answer_written = false;
-            if (write_sdp) { wipe(write_sdp, strlen(write_sdp)); free(write_sdp); write_sdp = NULL; }
+            discard_target(&state, true);
         }
-        was_active = active;
+        state.was_active = active;
 
-        if (!target[0] && now >= next_session_poll) {
-            char path[320];
-            snprintf(path, sizeof(path), "%s/sessions", base);
-            int status = 0;
-            if (firestore_list(settings, &session, path, "?pageSize=10",
-                               http, CLOUD_HTTP_MAX, &status)) {
-                char id[SESSION_ID_SIZE];
-                char created[CREATED_AT_SIZE];
-                if (find_new_session(http, handled_created, id, sizeof(id),
-                                     created, sizeof(created))) {
-                    memcpy(target, id, sizeof(target));
-                    memcpy(target_created, created, sizeof(target_created));
-                    target_since = now;
-                    offer_submitted = false;
-                    answer_written = false;
-                    ESP_LOGI(TAG, "session %s requested", target);
-                }
+        if (!state.target[0] && now >= state.next_session_poll) {
+            char id[SESSION_ID_SIZE];
+            rfc3339_time_t created = {0};
+            rfc3339_time_t now_time = {(int64_t)time(NULL), 0};
+            if (fetch_new_session(settings, &session, base, http, CLOUD_HTTP_MAX,
+                                  state.handled_has_created ? &state.handled_created : NULL,
+                                  &now_time, id, sizeof(id), &created, now,
+                                  &auth_recovery_blocked_until)) {
+                memcpy(state.target, id, sizeof(state.target));
+                state.target_created = created;
+                state.target_has_created = true;
+                state.target_since = now;
+                state.offer_submitted = false;
+                state.answer_written = false;
+                ESP_LOGI(TAG, "session %s requested", state.target);
             }
-            next_session_poll = now + SESSION_POLL_MS;
+            state.next_session_poll = now + SESSION_POLL_MS;
         }
 
-        if (target[0] && !offer_submitted && !active && now >= next_signal_poll) {
+        if (state.target[0] && !state.offer_submitted && !active &&
+            now >= state.next_signal_poll) {
             char path[384];
-            snprintf(path, sizeof(path), "%s/sessions/%s/signals", base, target);
+            snprintf(path, sizeof(path), "%s/sessions/%s/signals", base, state.target);
             int status = 0;
-            if (firestore_list(settings, &session, path, "?pageSize=20",
-                               http, CLOUD_HTTP_MAX, &status)) {
+            if (firestore_list_recovering(settings, &session, path, "?pageSize=20",
+                                          http, CLOUD_HTTP_MAX, &status, now,
+                                          &auth_recovery_blocked_until)) {
                 offer_sdp[0] = 0;
                 if (find_offer(http, offer_sdp, CLOUD_HTTP_MAX)) {
-                    if (webrtc_submit_offer(offer_sdp, target)) {
-                        offer_submitted = true;
-                        ESP_LOGI(TAG, "offer %s submitted (%u bytes)", target,
+                    if (webrtc_submit_offer(offer_sdp, state.target)) {
+                        state.offer_submitted = true;
+                        ESP_LOGI(TAG, "offer %s submitted (%u bytes)", state.target,
                                  (unsigned)strlen(offer_sdp));
                     }
                 }
                 wipe(offer_sdp, CLOUD_HTTP_MAX);
+            } else if (cloud_firestore_auth_failed(status)) {
+                ESP_LOGW(TAG, "signals for session %s rejected (HTTP %d); discarding target",
+                         state.target, status);
+                discard_target(&state, true);
             }
-            next_signal_poll = now + SIGNAL_POLL_MS;
+            state.next_signal_poll = now + SIGNAL_POLL_MS;
         }
 
-        if (target[0] && offer_submitted && !answer_written && !write_sdp && now >= next_answer_poll) {
-            if (webrtc_take_answer(&write_sdp, write_session, sizeof(write_session))) {
-                ESP_LOGI(TAG, "answer %s received from peer", write_session);
+        if (state.target[0] && state.offer_submitted && !state.answer_written &&
+            !state.write_sdp && now >= state.next_answer_poll) {
+            if (webrtc_take_answer(&state.write_sdp, state.write_session,
+                                   sizeof(state.write_session))) {
+                ESP_LOGI(TAG, "answer %s received from peer", state.write_session);
             }
-            next_answer_poll = now + ANSWER_POLL_MS;
+            state.next_answer_poll = now + ANSWER_POLL_MS;
         }
 
-        if (target[0] && write_sdp && !answer_written && now >= next_answer_poll) {
-            if (!strcmp(write_session, target)) {
+        if (state.target[0] && state.write_sdp && !state.answer_written &&
+            now >= state.next_answer_poll) {
+            if (!strcmp(state.write_session, state.target)) {
                 int status = 0;
-                if (write_answer(settings, &session, target, write_sdp, &status)) {
-                    answer_written = true;
-                    ESP_LOGI(TAG, "answer %s written (%u bytes)", target,
-                             (unsigned)strlen(write_sdp));
-                    wipe(write_sdp, strlen(write_sdp));
-                    free(write_sdp);
-                    write_sdp = NULL;
+                if (write_answer_recovering(settings, &session, state.target,
+                                            state.write_sdp, &status, now,
+                                            &auth_recovery_blocked_until)) {
+                    state.answer_written = true;
+                    ESP_LOGI(TAG, "answer %s written (%u bytes)", state.target,
+                             (unsigned)strlen(state.write_sdp));
+                    wipe(state.write_sdp, strlen(state.write_sdp));
+                    free(state.write_sdp);
+                    state.write_sdp = NULL;
+                } else if (cloud_firestore_auth_failed(status)) {
+                    ESP_LOGW(TAG,
+                             "answer for session %s rejected (HTTP %d); discarding target",
+                             state.target, status);
+                    discard_target(&state, true);
                 }
             } else {
-                wipe(write_sdp, strlen(write_sdp));
-                free(write_sdp);
-                write_sdp = NULL;
+                wipe(state.write_sdp, strlen(state.write_sdp));
+                free(state.write_sdp);
+                state.write_sdp = NULL;
             }
-            next_answer_poll = now + ANSWER_POLL_MS;
+            state.next_answer_poll = now + ANSWER_POLL_MS;
         }
 
-        if (target[0] && !active && now - target_since > SESSION_GIVE_UP_MS) {
-            ESP_LOGW(TAG, "session %s did not connect; ignoring it", target);
-            if (target_created[0]) {
-                memcpy(handled_created, target_created, sizeof(handled_created));
-            }
-            target[0] = 0;
-            offer_submitted = false;
-            answer_written = false;
-            if (write_sdp) { wipe(write_sdp, strlen(write_sdp)); free(write_sdp); write_sdp = NULL; }
+        if (state.target[0] && !active && now - state.target_since > SESSION_GIVE_UP_MS) {
+            ESP_LOGW(TAG, "session %s did not connect; ignoring it", state.target);
+            discard_target(&state, true);
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));

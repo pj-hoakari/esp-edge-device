@@ -84,11 +84,44 @@ tenants/{tenantId}/events/{eventId}/edgeDevices/{edgeDeviceId}/sessions/{session
 ```
 
 - セッションは観測ページ（console）が BFF 経由の `RequestConnection` で作る
-- ESP は `sessions` を `?pageSize=10` で読み、`status == "requested"` を探す
+- ESP は `sessions` を `?pageSize=40` で読み、`status == "requested"` を探す
+  - 新鮮な `requested` セッションが見つからない場合は、応答の `nextPageToken` を
+    URL エンコードして `?pageSize=40&pageToken=...` で最大 5 ページ（最大 200 文書）まで
+    辿る。古い文書が 10 件以上残っていても新しいセッションを見落としにくくしつつ、
+    応答は 1 ページずつ 32 KiB バッファに収め、ページ数も有界にする。
+    いずれかのページで新鮮な候補が見つかった時点でページングを止める
+  - `createdAt`（Firestore の RFC3339 UTC タイムスタンプ）が現在より5分（300秒）を
+    超えて古いセッションは、閉じた観測ページの残骸とみなして無視する。
+    小数秒も含めて比較し、ちょうど300秒（例: `300.000000000` 秒）は有効、
+    300秒を1ナノ秒でも超えたら無視する
+  - 端末の時計が SNTP で未同期の間に古いセッションを拾わないよう、`createdAt` が
+    端末の現在時刻より60秒を超えて未来のセッションも無視する。
+    ちょうど60秒は有効、60秒を1ナノ秒でも超えたら無視する
+  - この未来スキュー判定が有効なのは、起動直後で時計が epoch 0 付近など実時刻より
+    大きく遅れている間（実セッションが未来 +60 秒超に見えて拒否される）に限る。
+    端末時計が数分遅れているだけなら、実際には5分を超える古いセッションでも
+    端末からは新鮮に見えて採用され得る。また60秒を超えて遅れた時計では、
+    新しいセッションも未来 +60 秒超として拒否され続けるため SNTP 同期
+    （または `clock` による手動設定）が必要
+  - `createdAt` は小数秒をナノ秒精度で解釈する（Firestore の 0/3/6/9 桁に加え、
+    1〜9 桁はゼロ埋めして解釈し、10 桁以上は不正として扱う）
+  - `createdAt` が解釈できないセッションは新しいセッションとして採用しない
+  - 処理済みの最新 `createdAt` 以前のセッションは、パース済み時刻の比較で従来どおり無視する
+  - 新しさの選択は、有効な新鮮なセッションの中からパース済みの最新 `createdAt` を選ぶ
+    （小数桁が混在する文字列の辞書順には依存しない）
 - ESP は `signals` を `?pageSize=20` で読み、`from == "console"` の description/offer を探す
 - ESP は answer を `from: "edge"` で書く
   - `createdAt` は `batchWrite` の `updateTransforms` で `REQUEST_TIME` を設定する
   - ルールが `createdAt == request.time` を要求するため
+- ESP は `sessions` 読み取り・`signals` 読み取り・answer 書き込みで 401/403 を受けた場合、
+  トークンを再発行して同じ操作を 1 回だけ再試行する（期限切れトークンの通常復旧）
+  - 再試行後も 401/403 のときは、対象セッションが削除済み・権限なしとみなし、
+    `signals` や answer を叩き続けない。対象セッションを破棄して
+    offer/answer 状態と待機中の answer SDP をクリアし、その `createdAt` を
+    処理済みとして記録したうえで、次ループで `sessions` を即再取得し、
+    より新しい新鮮なセッションがあれば切り替える
+  - 同じ認証失敗ウィンドウでのトークン再発行は 5 秒間抑止し、300ms ごとの
+    `signals` ポーリングや 100ms ごとの answer 書き込みで再発行を連打しない
 - 観測ページは `from: "console"` で offer を書く（既存の `serverTimestamp()`）
 - ICE は non-trickle。観測ページは gathering complete まで待って offer を 1 回だけ書く
 - ESP は answer に自分の候補を含める。`jpeg` DataChannel は接続後に ESP が作る
