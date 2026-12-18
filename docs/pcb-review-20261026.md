@@ -2,7 +2,7 @@
 
 > 2026-12-18追記：回路図と基板レイアウトを改訂し、USB シリアル（CH340G と自動リセット）、
 > USB-C データ兼電源、F1/F2 の保護、TPS1117LV33S、SMD の Q1/Q2 を反映した。
-> `board/esp_webcam.kicad_pcb` は 56.0×35.0mm、両面実装の全配線・GND ベタで、
+> `board/esp_webcam.kicad_pcb` は 49.5×27.0mm、両面実装の全配線・GND ベタで、
 > ERC 0・DRC 0・未配線 0・回路図等価性 0（KiCad 10.0.8）。実機検証は未実施。
 > 本書の 2026-10-26 レビュー内容と DRC 14 件は旧基板に対する記録である。
 > 部品表と回路変更は [`akizuki-bom.md`](akizuki-bom.md)、電源は
