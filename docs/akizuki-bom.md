@@ -1,6 +1,7 @@
 # 秋月電子 部品表（2026-12-18 回路改訂）
 
-> 回路図のみの改訂。基板レイアウト（`board/esp_webcam.kicad_pcb`）は未更新。
+> 2026-12-18 の回路図・基板レイアウト改訂（67.0×44.0mm、全配線・GND ベタ）に反映済み。
+> 実機検証は未実施。
 > 価格・在庫は 2026-12-18 に秋月電子通商の通販ページで確認したもので、発注時に再確認する。
 > リスクレビューと未確認事項は [`circuit-review-20261218.md`](circuit-review-20261218.md) を参照する。
 
@@ -15,9 +16,9 @@ SMD 化の履歴は git 履歴を参照する。
 | U2 | 3.3V 1A 超低ドロップアウト LDO、SOT-223 | TPS1117LV33S | [117229](https://akizukidenshi.com/catalog/g/g117229/) | 5個入 ¥200 | 1=GND、2/タブ=OUT、3=IN。AZ1117CH から変更 |
 | U3 | USB-UART 変換IC、3.3V、SOP-16 | CH340G | [113544](https://akizukidenshi.com/catalog/g/g113544/) | 1個 ¥50 | 12MHz 水晶が必要。DTR/RTS を自動リセットに使用 |
 | J1 | USB-A メス、基板取付、スルーホール | USB-4AF-103BS-C | [111551](https://akizukidenshi.com/catalog/g/g111551/) | 1個 ¥70 | カメラ用 USB ホスト。専用フットプリント `esp_webcam:USB_A_ChangEnn_USB-4AF-103BS-C` |
-| J2 | USB-C 16P メス、USB 2.0、基板取付 | 5077CR-16-SMC2-BK-TR | [114356](https://akizukidenshi.com/catalog/g/g114356/) | 1個 ¥110 | シリアル兼 5V 電源入力。在庫僅少のため発注時確認。フットプリントはGCT USB4105で寸法一致確認済み |
+| J2 | USB-C 16P メス、USB 2.0、基板取付 | 5077CR-16-SMC2-BK-TR | [114356](https://akizukidenshi.com/catalog/g/g114356/) | 1個 ¥110 | シリアル兼 5V 電源入力。在庫僅少のため発注時確認。専用フットプリント `esp_webcam:USB_C_5077CR-16_SMC2`（GCT USB4105 ベース、A1/A12/B1/B12 パッドを穴クリアランス用に 0.6×1.00mm へ調整） |
 | Y1 | 12MHz 水晶振動子、負荷容量 20pF、HC-49/S | HUSG-12.000-20 | [108669](https://akizukidenshi.com/catalog/g/g108669/) | 1個 ¥30 | C9・C10 に 33pF を使用。HC49-4H_Vertical で寸法確認済み |
-| Q1, Q2 | NPN トランジスタ、TO-92、ピン順 E-C-B | 2SC1815L-Y-T92 | [106475](https://akizukidenshi.com/catalog/g/g106475/) | 20個入 ¥100 | DTR/RTS 自動リセット回路 |
+| Q1, Q2 | NPN トランジスタ、SMD（SOT-23 / SC-59）、ピン 1=B・2=E・3=C | 2SC2712-GR,LF | [100761](https://akizukidenshi.com/catalog/g/g100761/) | 40個入 ¥200 | DTR/RTS 自動リセット回路。hFE 200〜400、VCEO 50V、IC 150mA |
 | D1 | 赤色チップ LED、1608、625nm 15mcd | OSR50603C1E | [108274](https://akizukidenshi.com/catalog/g/g108274/) | 10個入 ¥100 | +3.3V 電源インジケーター |
 | F1 | リセッタブルヒューズ 1.1A 保持 / 2.2A トリップ、72V | MF-RX110/72-0 | [113585](https://akizukidenshi.com/catalog/g/g113585/) | 1個 ¥50 | USB-C VBUS 入力保護。専用フットプリント `esp_webcam:Fuse_Bourns_MF-RX110_72`（5.1mmピッチ） |
 | F2 | リセッタブルヒューズ 0.5A 保持 / 1A トリップ、60V | MF-R050 | [112628](https://akizukidenshi.com/catalog/g/g112628/) | 1個 ¥30 | カメラ VBUS 保護。専用フットプリント `esp_webcam:Fuse_Bourns_MF-R050`（5.1mmピッチ） |
@@ -58,13 +59,11 @@ J2（114356）は 2026-12-18 時点で在庫僅少（通販可能 113 個、グ�
 
 ### 検証済み標準フットプリント
 
-- J2: `Connector_USB:USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal`
-  （Neltron 5077CR-16 の推奨PCBレイアウトとパッド・穴・スロットが一致）
 - Y1: `Crystal:Crystal_HC49-4H_Vertical`（HUSG 10.7×4.3mm、ピッチ4.8mm に適合。
   穴径0.8はやや大きめ、3D高さは要確認）
 - U3: `Package_SO:SOIC-16_3.9x9.9mm_P1.27mm`
 - U2: `Package_TO_SOT_SMD:SOT-223-3_TabPin2`（タブは OUT）
-- Q1/Q2: `Package_TO_SOT_THT:TO-92_Inline`（1=E、2=C、3=B）
+- Q1/Q2: `Package_TO_SOT_SMD:SOT-23`（1=B、2=E、3=C。SC-59/SOT-23 の 2SC2712-GR に対応）
 - D1: `LED_SMD:LED_0603_1608Metric`
 - R1〜R7: `Resistor_SMD:R_0603_1608Metric`
 - C2/C3/C7/C8/C11: `Capacitor_SMD:C_0603_1608Metric`
@@ -73,6 +72,11 @@ J2（114356）は 2026-12-18 時点で在庫僅少（通販可能 113 個、グ�
 
 ### 専用フットプリント（`esp_webcam` ライブラリ）
 
+- J2: `esp_webcam:USB_C_5077CR-16_SMC2` — 標準 GCT USB4105 フットプリントは
+  Neltron 5077CR-16 の推奨PCBレイアウトとパッド・穴・スロットが一致するが、
+  A1/A12/B1/B12 のランドと NPTH 穴のクリアランスがプロジェクトの穴クリアランス
+  0.25mm を 0.194mm しか満たさないため、当該 4 パッドの高さを 1.15mm → 1.00mm に
+  短縮して専用フットプリントとして登録した（クリアランス 0.344mm）。
 - U1: `esp_webcam:ESP32-S3-WROOM-1` — 標準の `RF_Module:ESP32-S3-WROOM-1` をコピーし、
   サーマルビア12本のドリルを 0.20mm → 0.30mm に変更（プロジェクトの
   `min_through_hole_diameter: 0.3` 対応）。外周パッド・ピン1・アンテナ禁止領域は一致。
@@ -105,5 +109,8 @@ J2（114356）は 2026-12-18 時点で在庫僅少（通販可能 113 個、グ�
 - ボタンなしのため自動リセット失敗時に手動ダウンロードモードへ入る手段がない。
 - ESD 保護、カメラ VBUS の逆流防止・電流制限スイッチは省略。J1 と PC を A-A ケーブルで
   接続しない運用を守る。
-- 3Dモデル・筐体高さ、U2 の SOT-223 外形（データシートに図なし）、2SC1815 のリード
-  ピッチ、J2 の在庫・調達性、秋月の在庫・価格は発注・レイアウト時に再確認する。
+- 3Dモデル・筐体高さ、U2 の SOT-223 外形（データシートに図なし）、J2 の在庫・調達性、
+  秋月の在庫・価格は発注・レイアウト時に再確認する。
+- 基板は 67.0×44.0mm、29 部品、F.Cu/B.Cu の GND ベタと GND ステッチビア 16 本で
+  全配線済み。DRC 0 件・未配線 0・回路図等価性 0（2026-12-18、KiCad 10.0.8）。
+  実機での動作・発熱・電源・USB 通信は未確認。

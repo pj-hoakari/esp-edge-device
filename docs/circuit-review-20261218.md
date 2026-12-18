@@ -2,7 +2,8 @@
 
 電源・USB給電・保護・レギュレータ、USB-UART/ESP32統合、フットプリント/シンボル、
 秋月BOM・要件網羅の4観点で独立レビューした結果と、その後の修正をまとめる。
-**基板レイアウト（`board/esp_webcam.kicad_pcb`）は未更新。実機検証も未実施。**
+**基板レイアウト（`board/esp_webcam.kicad_pcb`）は 67.0×44.0mm で全配線・GND ベタ、
+DRC 0 件・未配線 0・回路図等価性 0（2026-12-18、KiCad 10.0.8）。実機検証は未実施。**
 
 確認方法:
 
@@ -25,9 +26,9 @@
 | CH340G シンボル | ライブラリと埋め込みキャッシュの Datasheet を秋月 `ch340.pdf`、Description を現行内容に更新。ライブラリ内のシンボル名を `CH340G` に統一 |
 | ドキュメント | AGENTS の AP7361C ピン配列の誤り、古い USB Serial/JTAG 前提の記述、電流予算・入力容量・放熱・フットプリント情報を更新 |
 
-検証済み標準フットプリント: J2（GCT USB4105 は Neltron 5077CR-16 の推奨ランドと一致）、
-Y1（HC49-4H）、U3（SOIC-16）、U2（SOT-223-3_TabPin2）、Q1/Q2（TO-92_Inline）、
-D1、R/C の 1608・2012・5mm disc。
+検証済み標準フットプリント: Y1（HC49-4H）、U3（SOIC-16）、U2（SOT-223-3_TabPin2）、
+Q1/Q2（SOT-23、1=B・2=E・3=C）、D1、R/C の 1608・2012・5mm disc。
+J2 は GCT USB4105 をベースに GND ランドを短縮した専用 `esp_webcam:USB_C_5077CR-16_SMC2`。
 
 ## 2. 残るリスク・未確認事項
 
@@ -109,8 +110,8 @@ D1、R/C の 1608・2012・5mm disc。
 
 - LED D1 は Vf typ 1.8V、15mcd@5mA。R4 1kΩ では約 1.5mA で暗め（定格内）。
   視認性を上げるなら 330〜470Ω へ変更する。
-- Q1/Q2 のベース電流は約 0.26mA、コレクタ定常電流は約 0.33mA で 2SC1815 の定格内。
-  VEBO 5V に対し逆バイアス 3.3V で問題ない。
+- Q1/Q2 のベース電流は約 0.26mA、コレクタ定常電流は約 0.33mA で 2SC2712-GR の定格内
+  （IC 150mA、PC 150mW）。VEBO 5V に対し逆バイアス 3.3V で問題ない。
 - 水晶 Y1 は CL=20pF、C9/C10 33pF で計算上整合。最新 WCH 資料の推奨も 33pF。
   実機で発振余裕・ボーレート誤差を確認する。Y1 の動作温度は −20〜+70°C。
 - GPIO3 は未接続（内部プルなし）。既定 eFuse では JTAG 選択に無視されるが、
@@ -118,8 +119,8 @@ D1、R/C の 1608・2012・5mm disc。
 - GPIO46 は未接続で内部プルダウン依存。ダウンロードモードのノイズ余裕を上げるなら
   10kΩ プルダウンを検討する。
 - J2 は在庫僅少。秋月の USB-C 16P 基板用メスは 114356 のみで直接代替なし。
-- 3Dモデル・筐体高さ、U2 の SOT-223 外形（データシートに図なし）、2SC1815 の
-  リードピッチ、J1 実物のシールドタブ嵌合（0.11mm 差を修正済みだが現物確認は必要）。
+- 3Dモデル・筐体高さ、U2 の SOT-223 外形（データシートに図なし）、
+  J1 実物のシールドタブ嵌合（0.11mm 差を修正済みだが現物確認は必要）。
 
 ## 3. 実機・レイアウトで確認する項目
 
@@ -147,5 +148,5 @@ D1、R/C の 1608・2012・5mm disc。
 - Bourns MF-R: https://www.bourns.com/docs/Product-Datasheets/mf-r.pdf
 - HUSG-12.000-20: https://akizukidenshi.com/goodsaffix/HUSG-12.000-20_20190701.pdf
 - ESP32-S3-WROOM-1: https://akizukidenshi.com/goodsaffix/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf
-- UTC 2SC1815: https://akizukidenshi.com/goodsaffix/2SC1815_unisonic.pdf
+- Toshiba 2SC2712-GR: 秋月商品ページ https://akizukidenshi.com/catalog/g/g100761/ を参照
 - esptool Boot Mode Selection: https://docs.espressif.com/projects/esptool/en/latest/esp32s3/advanced-topics/boot-mode-selection.html

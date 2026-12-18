@@ -1,6 +1,7 @@
 # 3.3V レギュレータ U2 の選定
 
-> 2026-12-18 時点の回路図改訂。基板レイアウト（`board/esp_webcam.kicad_pcb`）は未更新。
+> 2026-12-18 時点の回路図・基板レイアウト改訂。回路図・配線・GND ベタまで
+> `board/esp_webcam.kicad_pcb` に反映済み（実機検証は未実施）。
 > 部品表は [`akizuki-bom.md`](akizuki-bom.md) を参照する。
 
 ## 現在の採用品：TPS1117LV33S（秋月 117229）
