@@ -63,10 +63,16 @@ python tools/flash_debugprobe.py --port PORT
 
 - 通常の書き込みでは NVS の設定・証明書・トークンは保持される。
   `--erase` や `erase-flash` はそれらを消す。
+- 2026-12-18 改訂の新基板では、J2 の USB-C → CH340G → UART0（GPIO43/44）で
+  書き込み・設定する。PC 側には CH340G のシリアルポート（`/dev/cu.usbserial-*` や
+  `COMx` など）が見える。CH340G のドライバが必要な OS では秋月掲載の
+  `CH341SER` などを導入する。内蔵 USB（GPIO19/20）はカメラ用ホスト専用。
+- 旧基板で内蔵 USB Serial/JTAG を書き込みに使う場合、カメラ接続中は内蔵 USB PHY が
+  USB ホストになり USB Serial/JTAG が見えなくなるため、書き込み時はカメラを外す。
 - Pico debugprobe は GP4→GPIO44（RX）、GP5→GPIO43（TX）、GND 共通。
-  書き込み時は IO0=GND、終了後は IO0 を外して EN リセット。
-- カメラ接続中は内蔵 USB PHY が USB ホストになり、USB Serial/JTAG が
-  見えなくなる。書き込み時はカメラを外す。
+  書き込み時は IO0=GND、終了後は IO0 を外して EN リセット。新基板では CH340G の UART と
+  直結しているため、通常は J2 の CH340G を使い、debugprobe 使用時は CH340G 側を
+  切り離すかモジュール端子へ直接接続する（リセット/BOOT ボタン・テスト点はない）。
 - NVS 暗号化へ移行するときは全消去して再プロビジョニングする。
   `nvs_keys` だけを消してはいけない。
 
@@ -224,7 +230,8 @@ python3 esp_webcam/tests/run_host_tests.py
 - JPEG は 1 枚 256KiB まで。超過フレームは破棄する。
 - 内蔵 USB PHY は GPIO19=D−、GPIO20=D+。書き込み・ログは UART0 を使う。
 - カメラの VBUS には 5V 給電が必要。電流制限・逆流保護・突入電流を確認する。
-  PC と基板を A-A ケーブルで接続して書き込まない。
+  PC と基板を A-A ケーブルで接続して書き込まない。新基板の書き込み・設定は
+  J2 の USB-C（CH340G 経由 UART0）を使う。
 - 同時接続は 1 台。ESP は 1 つの peer しか持たない。
 - offer から 30 秒たっても DataChannel が開いていない peer は閉じる。ICE が成立しない peer を開いたままにすると、Wi-Fi の通信が止まることがあった。
 
@@ -282,7 +289,7 @@ python3 esp_webcam/tests/run_host_tests.py
 | 認可が必要と表示される | `show` で状態を確認し、Web Serial の `device_authorization` から再承認する。時計も確認 |
 | 設定が消えた | NVS 暗号化の変更時に全消去したか確認。再プロビジョニングする |
 | MJPEG しか出ない | `signaling` が `off`、または WebRTC 未接続。MJPEG は診断用 |
-| PC からカメラが見えない | USB ホスト起動後は USB Serial/JTAG が見えない。書き込み時はカメラを外す |
+| PC からカメラが見えない | USB ホスト起動後は内蔵 USB Serial/JTAG が見えない（新基板の書き込み・設定は J2 の CH340G 経由 UART0。旧基板で内蔵 USB を書き込みに使う場合はカメラを外す） |
 
 ## 根拠資料
 

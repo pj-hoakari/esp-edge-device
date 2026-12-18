@@ -9,7 +9,7 @@ USB UVC カメラの MJPEG を ESP32-S3 で受け取り、WebRTC の `jpeg` Data
 | 項目 | 内容 |
 | --- | --- |
 | カメラ | USB UVC MJPEG、1280×720、VID:PID `349C:3307` |
-| MCU | ESP32-S3-WROOM-1-N8R8（Flash 8MB / PSRAM 8MB） |
+| MCU | ESP32-S3-WROOM-1-N16R8（Flash 16MB / PSRAM 8MB） |
 | 映像 | JPEG を再圧縮せず `jpeg` DataChannel で送信。映像トラックは使わない |
 | シグナリング | tolo-edge-bridge の Firestore。Device Authorization Grant で認可 |
 | 設定 | UART0 / Web Serial から NVS へ保存。NVS は既定で暗号化 |
@@ -62,9 +62,14 @@ python tools/flash_serial.py --port PORT
 - 実機で Wi-Fi 接続、UVC 受信、DataChannel 経由のカラー HD 映像を確認済み。
 - 常時 6fps は未達。5 秒区間で下回る場合がある。詳細は
   [`docs/webrtc-profile-20261101.md`](docs/webrtc-profile-20261101.md)。
-- 基板は ERC 0、未配線 0、回路図との不一致 0、DRC 14 件
-  （穴径 12・シルク 2）。設計上の未解決事項は
-  [`docs/pcb-review-20261026.md`](docs/pcb-review-20261026.md)。
+- 2026-12-18 に回路図を改訂（N16R8、CH340G USB シリアル＋自動リセット、
+  USB-C データ兼電源、F1/F2、TPS1117LV33S）。回路図の ERC は 0 件。
+  基板レイアウト（`board/esp_webcam.kicad_pcb`）は未更新で、既存の DRC 14 件
+  （穴径 12・シルク 2）と回路図との不一致はレイアウト更新まで残る。
+  設計上の未解決事項は [`docs/pcb-review-20261026.md`](docs/pcb-review-20261026.md)、
+  秋月部品表は [`docs/akizuki-bom.md`](docs/akizuki-bom.md)、
+  回路レビューと残る実測項目は
+  [`docs/circuit-review-20261218.md`](docs/circuit-review-20261218.md)。
 - NVS 暗号化の実機再起動確認、802.1X の全方式、長時間性能は未確認。
 
 ## ライセンス

@@ -1,5 +1,12 @@
 # PCBと映像配信構成の再レビュー
 
+> 2026-12-18追記：回路図のみ改訂し、USB シリアル（CH340G と自動リセット）、
+> USB-C データ兼電源、F1/F2 の保護、TPS1117LV33S を追加・変更した。
+> `board/esp_webcam.kicad_pcb` は未更新のため、本書の基板レビュー内容と
+> DRC 14 件は旧基板に対する記録のままである。回路図の ERC は 0 件。
+> 部品表と回路変更は [`akizuki-bom.md`](akizuki-bom.md)、電源は
+> [`power-input.md`](power-input.md) を参照する。
+>
 > 2026-10-31追記：本書は10月26日時点のレビュー記録である。現在の依頼は
 > カラーHD（1280×720）・6fps以上の維持を目指すJPEGをWebRTC DataChannelで配信する方式に変更された。
 > `../esp_webcam/README.md` に新しいファームウェアと検証手順を記載した。
