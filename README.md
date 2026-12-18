@@ -63,8 +63,8 @@ python tools/flash_serial.py --port PORT
 - 常時 6fps は未達。5 秒区間で下回る場合がある。詳細は
   [`docs/webrtc-profile-20261101.md`](docs/webrtc-profile-20261101.md)。
 - 2026-12-18 に回路図と基板レイアウトを改訂（N16R8、CH340G USB シリアル＋自動リセット、
-  USB-C データ兼電源、F1/F2、TPS1117LV33S、SMD の Q1/Q2）。基板は 67.0×44.0mm、
-  全配線・F.Cu/B.Cu の GND ベタ。ERC 0、DRC 0、未配線 0、回路図等価性 0
+  USB-C データ兼電源、F1/F2、TPS1117LV33S、SMD の Q1/Q2）。基板は 56.0×35.0mm、
+  両面実装（上面 14・下面 15 部品）、全配線・F.Cu/B.Cu の GND ベタ。ERC 0、DRC 0、未配線 0、回路図等価性 0
   （KiCad 10.0.8）。実機検証は未実施。
   設計上の未解決事項は [`docs/pcb-review-20261026.md`](docs/pcb-review-20261026.md)、
   秋月部品表は [`docs/akizuki-bom.md`](docs/akizuki-bom.md)、
