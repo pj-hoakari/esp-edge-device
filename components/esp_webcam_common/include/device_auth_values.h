@@ -39,6 +39,8 @@ device_auth_result_t device_auth_parse_token(const char *json, device_auth_token
 /* Formats the unsolicited device_authorization line. Never includes a token. */
 bool device_auth_format_start(const device_auth_start_t *start, char *out, size_t size);
 
+int64_t device_auth_wall_clock(int64_t raw);
+int64_t device_auth_pending_remaining(const cloud_settings_t *settings, int64_t now);
 bool device_auth_state_begin(cloud_settings_t *settings, const device_auth_start_t *start,
                              int64_t now);
 bool device_auth_state_approved(cloud_settings_t *settings, const device_auth_tokens_t *tokens,

@@ -26,7 +26,7 @@ def main():
             subprocess.run(args, check=True, capture_output=True, text=True)
             result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
             lines = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
-            assert sum(line.get('type') == 'device_authorization' for line in lines) == 1
+            assert sum(line.get('type') == 'device_authorization' for line in lines) == 3
             assert 'dummy-refresh' not in result.stdout and 'dummy-device-code' not in result.stdout
             assert 'device_auth_worker_test: ok' in result.stdout
         # Compile the unmodified peer loop and globals from main.c. Platform

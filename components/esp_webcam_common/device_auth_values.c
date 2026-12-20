@@ -10,6 +10,7 @@
 #define DEFAULT_POLL_INTERVAL 5
 #define REFRESH_TOKEN_TTL_SECONDS (24 * 60 * 60)
 #define GRANT_MAX_SECONDS (7 * 24 * 60 * 60)
+#define WALL_CLOCK_FLOOR 1767225600
 
 static void wipe(void *data, size_t size)
 {
@@ -152,9 +153,23 @@ void device_auth_state_clear_pending(cloud_settings_t *s)
     s->poll_interval_s = 0;
 }
 
+int64_t device_auth_wall_clock(int64_t raw)
+{
+    return raw >= WALL_CLOCK_FLOOR ? raw : 0;
+}
+
+int64_t device_auth_pending_remaining(const cloud_settings_t *s, int64_t now)
+{
+    now = device_auth_wall_clock(now);
+    if (!s || s->authorization_state != CLOUD_AUTH_PENDING || !now ||
+        s->device_code_expires_at <= now) return 0;
+    return s->device_code_expires_at - now;
+}
+
 bool device_auth_state_begin(cloud_settings_t *s, const device_auth_start_t *start, int64_t now)
 {
     if (!s || !start) return false;
+    now = device_auth_wall_clock(now);
     clear_tokens(s);
     snprintf(s->device_code, sizeof(s->device_code), "%s", start->device_code);
     snprintf(s->user_code, sizeof(s->user_code), "%s", start->user_code);
@@ -170,6 +185,7 @@ bool device_auth_state_approved(cloud_settings_t *s, const device_auth_tokens_t 
                                 int64_t now)
 {
     if (!s || !tokens || !tokens->access_token[0]) return false;
+    now = device_auth_wall_clock(now);
     cloud_token_claims_t claims = {0};
     if (!cloud_token_parse(tokens->access_token, s->edge_device_id, now, &claims)) {
         wipe(&claims, sizeof(claims));
