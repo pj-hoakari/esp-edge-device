@@ -92,6 +92,10 @@ int auth_worker_test(void) {
     assert(strstr(request_url, "/oauth2/device_authorization"));
     device_auth_process_requests();
     assert(requests == 1); /* one dequeue, one user_code JSON line */
+    active.device_code_expires_at = 0;
+    assert(device_auth_start() && requests == 1);
+    mock_time_us += 601 * 1000 * 1000;
+    assert(device_auth_start() && requests == 2);
 
     approved();
     reply = "{\"error\":\"invalid_grant\"}"; http_status = 400;

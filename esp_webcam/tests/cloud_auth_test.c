@@ -333,6 +333,31 @@ static void session_logic_checks(void)
     assert(cloud_session_next_action(&session, &settings, 1500) == CLOUD_SESSION_REISSUE);
 }
 
+static void unsynced_clock_checks(void)
+{
+    int64_t now = (int64_t)time(NULL);
+    assert(device_auth_wall_clock(13) == 0 && device_auth_wall_clock(0) == 0);
+    assert(device_auth_wall_clock(now) == now);
+
+    cloud_settings_t settings = {.version = CLOUD_SETTINGS_VERSION};
+    device_auth_start_t start = {.expires_in = 600, .interval = 5};
+    strcpy(start.device_code, "device");
+    strcpy(start.user_code, "ABCD-EFGH");
+    strcpy(start.verification_uri, "https://idp.example/device");
+    assert(device_auth_state_begin(&settings, &start, 13));
+    assert(settings.authorization_state == CLOUD_AUTH_PENDING);
+    assert(settings.device_code_expires_at == 0);
+    assert(device_auth_pending_remaining(&settings, now) == 0);
+
+    settings.device_code_expires_at = 1797755400;
+    assert(device_auth_pending_remaining(&settings, 13) == 0);
+    assert(device_auth_pending_remaining(&settings, 0) == 0);
+    assert(device_auth_pending_remaining(&settings, 1797755400) == 0);
+    assert(device_auth_pending_remaining(&settings, 1797755000) == 400);
+    settings.authorization_state = CLOUD_AUTH_NONE;
+    assert(device_auth_pending_remaining(&settings, 1797755000) == 0);
+}
+
 int main(void)
 {
     url_checks();
@@ -340,6 +365,7 @@ int main(void)
     token_checks();
     device_response_checks();
     state_checks();
+    unsynced_clock_checks();
     session_logic_checks();
     puts("cloud settings, device authorization, and token tests passed");
     return 0;

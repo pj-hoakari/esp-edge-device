@@ -36,6 +36,7 @@ static int64_t refresh_at_ms;
 static int64_t refresh_retry_at_ms;
 static int64_t next_start_ms;
 static int64_t next_poll_ms;
+static int64_t pending_deadline_ms;
 static unsigned start_backoff = RETRY_MIN_SECONDS;
 static unsigned poll_backoff = RETRY_MIN_SECONDS;
 static unsigned refresh_backoff = RETRY_MIN_SECONDS;
@@ -48,8 +49,7 @@ static void wipe(void *data, size_t size)
 
 static int64_t wall_now(void)
 {
-    time_t now = time(NULL);
-    return now > 0 ? (int64_t)now : 0;
+    return device_auth_wall_clock((int64_t)time(NULL));
 }
 
 static int64_t mono_ms(void)
@@ -241,15 +241,15 @@ static bool start_locked(void)
     bool ok = false;
     const cloud_settings_t *current = cloud_settings_active();
     int64_t now = wall_now();
-    if (current->authorization_state == CLOUD_AUTH_PENDING &&
-        (!current->device_code_expires_at || !now ||
-         now < current->device_code_expires_at)) {
+    int64_t remaining = device_auth_pending_remaining(current, now);
+    if (!remaining && current->authorization_state == CLOUD_AUTH_PENDING &&
+        pending_deadline_ms > mono_ms())
+        remaining = (pending_deadline_ms - mono_ms()) / 1000;
+    if (remaining > 0) {
         snprintf(work->start.user_code, sizeof(work->start.user_code), "%s", current->user_code);
         snprintf(work->start.verification_uri, sizeof(work->start.verification_uri), "%s",
                  current->verification_uri);
-        work->start.expires_in = current->device_code_expires_at > 0 && now > 0 ?
-            current->device_code_expires_at - now : 0;
-        if (work->start.expires_in < 0) work->start.expires_in = 0;
+        work->start.expires_in = remaining;
         ok = true;
         goto done;
     }
@@ -283,6 +283,7 @@ static bool start_locked(void)
         print_error("could not save device authorization");
         goto done;
     }
+    pending_deadline_ms = mono_ms() + work->start.expires_in * 1000;
     next_start_ms = mono_ms() + (int64_t)work->start.interval * 1000;
     next_poll_ms = next_start_ms;
     reset_backoff(&start_backoff);
