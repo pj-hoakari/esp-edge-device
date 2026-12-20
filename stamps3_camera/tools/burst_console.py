@@ -255,7 +255,7 @@ def main():
     parser.add_argument("device", help="device IPv4 address")
     parser.add_argument("--bursts", type=int, default=3)
     parser.add_argument("--count", type=int, default=5)
-    parser.add_argument("--interval", type=int, default=300)
+    parser.add_argument("--interval", type=int, default=200)
     parser.add_argument("--idle", type=float, default=15)
     parser.add_argument("--ping-every", type=float, default=3)
     parser.add_argument("--loss", type=float, default=0, help="drop this fraction of received datagrams after the channels open")
