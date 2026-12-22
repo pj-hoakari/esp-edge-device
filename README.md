@@ -1,6 +1,12 @@
-# esp_webcam
+# esp-edge-device
 
-USB UVC カメラの MJPEG を ESP32-S3 で受け取り、WebRTC の `jpeg` DataChannel で
+観測ページへ映像を送る ESP32-S3 カメラ端末のリポジトリ。次の 2 つの端末を扱う。
+
+- `esp_webcam`: USB UVC カメラの映像を常時送る端末。「構成」「クイックスタート」「現在の状態」の節は、この端末について書く。
+- `stamps3_camera`: 観測ページの依頼を受けたときだけ JPEG をバーストで送る、
+  M5StampS3 Bat の端末。詳細は [`stamps3_camera/README.md`](stamps3_camera/README.md) を参照する。
+
+`esp_webcam` は、USB UVC カメラの MJPEG を ESP32-S3 で受け取り、WebRTC の `jpeg` DataChannel で
 観測ページへ送る機器。KiCad による基板設計と ESP-IDF ファームウェアを同じ
 リポジトリで管理する。
 
@@ -25,6 +31,7 @@ ESP はビューアーを配信しない。観測ページは tolo-web 側を使
 | `board/` | KiCad 10 の回路図・基板・専用シンボル |
 | `components/esp_webcam_common/` | `esp_webcam` と `stamps3_camera` が共有するファームウェア部品 |
 | `esp_webcam/` | ESP-IDF v6.1 ファームウェア |
+| `stamps3_camera/` | M5StampS3 Bat 用の ESP-IDF ファームウェア |
 | `docs/` | 設計・調査・測定の記録 |
 | `viewer-server/` | 旧シグナリングサーバー（未使用） |
 
@@ -50,6 +57,7 @@ python tools/flash_serial.py --port PORT
 
 - [`docs/README.md`](docs/README.md) — ドキュメント一覧。
 - [`esp_webcam/README.md`](esp_webcam/README.md) — ビルド、書き込み、設定、運用。
+- [`stamps3_camera/README.md`](stamps3_camera/README.md) — StampS3 端末の構成とバースト観測。
 - [`docs/tolo-edge-bridge-20261102.md`](docs/tolo-edge-bridge-20261102.md) —
   Firestore シグナリングと認可。
 - [`docs/pcb-review-20261026.md`](docs/pcb-review-20261026.md) — 基板の未解決事項。
