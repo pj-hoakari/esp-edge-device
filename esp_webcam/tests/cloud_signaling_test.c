@@ -1007,6 +1007,14 @@ static void session_poll_paginates_bounded_until_fresh(void)
     assert(!strcmp(list_queries[0], "?pageSize=40"));
     assert(!strcmp(list_queries[1],
                    "?pageSize=40&pageToken=tok%2F1%2Babc%3D%3D"));
+    assert(cloud_signaling_online());
+
+    list_failures = 1;
+    list_fail_status = 500;
+    assert(!fetch_new_session(&settings, &session, base, response,
+                              sizeof(response), NULL, &now_time, id, sizeof(id),
+                              &created, TEST_NOW, &blocked));
+    assert(!cloud_signaling_online());
 
     /* A fresh candidate on the first page does not stop the bounded scan:
      * the next page is still checked so a newer session there can win. */

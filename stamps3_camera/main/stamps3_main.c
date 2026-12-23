@@ -11,6 +11,7 @@
 #include "diag.h"
 #include "network_settings.h"
 #include "nvs_boot.h"
+#include "status_led.h"
 #include "webrtc.h"
 #include "wifi_auth.h"
 
@@ -27,12 +28,14 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *event = data;
+        status_led_set_wifi(false);
         ESP_LOGW(TAG, "Wi-Fi disconnected: reason %d, rssi %d", event->reason, event->rssi);
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = data;
+        status_led_set_wifi(true);
         ESP_LOGI(TAG, "Wi-Fi connected: " IPSTR, IP2STR(&event->ip_info.ip));
     }
 }
@@ -40,6 +43,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 void app_main(void)
 {
     original_log = esp_log_set_vprintf(gated_log);
+    status_led_start();
     diag_start();
     ESP_ERROR_CHECK(nvs_boot_init());
     network_settings_load();
