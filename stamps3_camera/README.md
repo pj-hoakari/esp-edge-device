@@ -11,6 +11,7 @@ JPEG は `esp_webcam` と同じ `jpeg` DataChannel（JPG1 形式）で送るが�
 | `main/stamps3_main.c` | 起動順序（NVS、シリアル設定、カメラ、Wi-Fi、WebRTC） |
 | `main/camera_ov3660.c` | esp32-camera で OV3660 から 720p の JPEG を取り込み、寸法と構造を検証して最新の 1 枚を `camera_read_frame` に渡す |
 | `main/burst_sender.c` | WebRTC の peer を持ち、依頼に応じてバーストを送る。撮影は専用のタスクが撮影時刻ごとに PSRAM のキューへ入れ、peer のタスクがキューから順に送る |
+| `main/status_led.c`、`main/status_led_state.c` | 本体の RGB LED に動作状況を表示する。状態と色の決定は後者にある（ホストテストあり） |
 | `main/burst.c` | 依頼の解析とバーストの撮影時刻の管理（ホストテストあり） |
 | `main/local_signaling.c` | 開発用。LAN の HTTP で SDP offer を受ける |
 | `tools/burst_console.py` | 開発用。観測ページの代わりにバーストを依頼して検証する |
@@ -43,6 +44,33 @@ tolo-web の観測ページ（v0.16.0 以降）はこの契約で依頼する。
 
 `esp_webcam` の HTTP 診断（`/status`、`/rtc-status`、`/stream` など）は載せていない。
 状態は `logs on` で出るログで見る（`camera: captured ... fps` と `burst: burst ... done`）。
+
+## LED の表示
+
+本体の RGB LED で動作状況を示す。複数の状態が当てはまるときは、表の上の行を優先する。
+点滅は 1 秒周期である。
+
+| LED | 状態 | 対処 |
+|---|---|---|
+| 赤の点灯 | カメラの画像が 5 秒以上取れていない | カメラの取り付けを確かめて再起動する |
+| 白の点灯 | 起動中（最初の画像を待っている） | 待つ。繰り返し白に戻るときは再起動を繰り返している |
+| 赤の点滅 | Wi-Fi かクラウドの設定がない | 「設定」のとおり設定して再起動する |
+| 青の点滅 | Wi-Fi に接続していない | SSID、パスワード、電波を確かめる |
+| 紫の点灯 | フレームを送信中 | |
+| 水色の点灯 | 観測ページと接続中 | |
+| 黄の点滅 | デバイスの承認を待っている、または再承認が要る | 管理 UI で承認する |
+| 緑の点滅 | 承認済みだが、Firestore のセッション一覧を取得できていない | 続くときはネットワークと Edge Bridge を確かめる |
+| 緑の点灯 | 観測ページの接続を待っている | |
+
+ローカルシグナリングのビルドは、クラウドの設定、承認、Firestore の状態を見ない。
+
+- LED は ESP32 の GPIO ではなく、電源管理 IC（M5PM1、I2C アドレス 0x6E）につながっている。ESP32 は I2C で M5PM1 に色を書き込む。I2C のピンはカメラの SCCB と同じ GPIO47/48 なので、`status_led_start` が作ったバスをカメラと共有する。
+- 表示は `diag` のタスクが更新する。専用のタスクやバッファは作らない。内蔵 RAM の使用量は、静的な領域が約 10 バイト、ヒープが約 100 バイト（I2C デバイスのハンドル）である。PSRAM は使わない。
+- 色が変わるときだけ I2C で書き込む。3.3V の落ち込みを増やさないよう、明るさを最大の約 1 割に抑えている。
+- M5PM1 が色を保持するので、ESP32 が止まっても最後の色が残る。
+- M5PM1 と通信できないときは、`led: Status LED disabled` をログに出し、LED なしで動作を続ける。
+
+出典: [M5PM1 のライブラリとデータシート](https://github.com/m5stack/M5PM1)、[Stamp-S3Bat](https://docs.m5stack.com/en/core/Stamp-S3Bat)
 
 ## 対象と前提
 
@@ -123,10 +151,11 @@ ESP の IPv4 はシリアルの `show` で確かめる。
 
 取りこぼしは `--loss <割合>` で調べる。チャネルが開いた後に受け取ったデータグラムを、ハーネス側でこの割合だけ捨てる。ESP から Mac への向きの損失だけを模す。
 
-バーストのロジックのホストテストはリポジトリ直下で実行する。
+バーストのロジックと LED の状態のホストテストはリポジトリ直下で実行する。
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror stamps3_camera/tests/burst_test.c stamps3_camera/main/burst.c -o /tmp/burst_test && /tmp/burst_test
+cc -std=c11 -Wall -Wextra -Werror stamps3_camera/tests/status_led_test.c stamps3_camera/main/status_led_state.c -o /tmp/status_led_test && /tmp/status_led_test
 ```
 
 ## 設定
@@ -200,8 +229,19 @@ Mac から Wi-Fi（RSSI −56〜−64dBm、TX 20dBm）で接続し、被写体�
 tolo-walk-calibration-poc のシミュレーションで、上の実測の撮影時刻を使い、通常の観測と周回キャリブレーションの両方を確かめた（詳細は tolo-walk-calibration-poc の `docs/device-timing-check.md`）。
 300ms では、速く歩く人を BYTETracker が追いきれず、キャリブレーションの最低限にも届かない。
 
+## 確認したこと（2026-12-23、LED）
+
+ブラウンアウトの再起動が続いている個体で、通常のビルドとローカルシグナリングのビルドを使って確かめた。
+
+- M5PM1 のレジスタを読み戻し、LED の給電、GPIO0 の設定、色の値が意図どおりであること。カメラと I2C バスを共有したまま、カメラの取り込みが続くこと
+- 通常のビルドで、起動中、Wi-Fi 未接続、Firestore 未取得の順に表示の状態が変わること
+- 内部 RAM の空きの最小値は、LED のないビルドと同じ約 40KB（通常のビルド、観測ページの接続なし）
+- 50 秒ずつ 3 回の試験で、ブラウンアウトは LED のないビルドで計 12 回、LED のあるビルドで計 13 回だった。回ごとの差（1〜7 回）が大きく、LED の小さな影響の有無までは分からない
+
 ## 確かめていないこと
 
+- LED の見え方（実際の色と明るさ）と消費電流
+- 待機中（緑の点灯）、接続中、送信中、設定なし、未承認、カメラの異常の表示。状態の判定はホストテストでだけ確かめた
 - このファームウェアの通常のビルド（クラウドシグナリング）での、tolo-web の観測ページとの接続
 - 人が写る場面での 1 枚の大きさ（2026-12-20 の試験は無地の天井で約 25〜30KB）
 - キューにフレームが残ったまま peer を閉じたときの解放、長時間の連続試験

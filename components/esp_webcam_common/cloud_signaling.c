@@ -1,6 +1,7 @@
 #include "cloud_signaling.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,9 @@
 #include "webrtc.h"
 
 static const char *TAG = "cloud";
+static atomic_bool online;
+
+bool cloud_signaling_online(void) { return atomic_load(&online); }
 
 #define SESSION_ID_SIZE 64
 #define CREATED_AT_SIZE 40
@@ -521,10 +525,11 @@ static bool fetch_new_session(const cloud_settings_t *settings,
             if (written < 0 || (size_t)written >= sizeof(query)) return false;
         }
         int status = 0;
-        if (!firestore_list_recovering(settings, session, path, query,
-                                       http, http_size, &status, now_ms,
-                                       auth_recovery_blocked_until))
-            break;
+        bool listed = firestore_list_recovering(settings, session, path, query,
+                                                http, http_size, &status, now_ms,
+                                                auth_recovery_blocked_until);
+        atomic_store(&online, listed);
+        if (!listed) break;
         char candidate[SESSION_ID_SIZE];
         rfc3339_time_t candidate_created = {0};
         bool have_candidate = find_new_session(http, handled_created, now_time,
@@ -679,6 +684,7 @@ static void cloud_task(void *arg)
     for (;;) {
         device_auth_process_requests();
         if (!device_auth_ensure_access()) {
+            atomic_store(&online, false);
             /* Never resume a previous identity's Firebase session or SDP after
              * reapproval. The peer task owns closing its own connection. */
             wipe(&session, sizeof(session));
@@ -699,6 +705,7 @@ static void cloud_task(void *arg)
         }
         reported_reapproval = false;
         if (!ensure_session(settings, &session)) {
+            atomic_store(&online, false);
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }

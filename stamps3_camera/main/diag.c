@@ -14,6 +14,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "status_led.h"
 #if CONFIG_STAMPS3_DIAG_HEAP
 #include "esp_heap_trace.h"
 #define TRACE_RECORDS 3000
@@ -233,6 +234,7 @@ static void diag_task(void *arg)
         rtc.now.internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         rtc.now.internal_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
         rtc.now.burst_id = atomic_load(&burst_id);
+        status_led_update(now, (int32_t)(rtc.now.up_ms - rtc.now.last_send_ms) < 500);
         if (now - last_log >= 10000000) {
             char report[DIAG_REPORT_MAX], *rest = report;
             diag_report(report, sizeof(report));

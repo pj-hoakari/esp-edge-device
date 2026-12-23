@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 #include "camera.h"
 #include "jpeg_frame.h"
+#include "status_led.h"
 
 #define PIN_PWDN 39
 #define PIN_RESET 41
@@ -35,6 +36,18 @@ size_t camera_read_frame(uint8_t *out, camera_frame_info_t *info)
     info->captured_us = latest_at;
     xSemaphoreGive(lock);
     return n;
+}
+
+void camera_get_status(uvc_camera_status_t *status)
+{
+    *status = (uvc_camera_status_t){.width = CAMERA_WIDTH, .height = CAMERA_HEIGHT};
+    if (!lock) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    status->state = latest_sequence ? CAMERA_STREAMING : CAMERA_WAITING;
+    status->valid_jpegs = latest_sequence;
+    status->last_frame_bytes = latest_size;
+    status->last_valid_us = latest_at;
+    xSemaphoreGive(lock);
 }
 
 static void capture_task(void *arg)
@@ -86,7 +99,7 @@ void camera_start(void)
     vTaskDelay(pdMS_TO_TICKS(500));
     const camera_config_t cfg = {
         .pin_pwdn = PIN_PWDN, .pin_reset = PIN_RESET, .pin_xclk = 46,
-        .pin_sccb_sda = 48, .pin_sccb_scl = 47,
+        .pin_sccb_sda = -1, .pin_sccb_scl = -1, .sccb_i2c_port = BOARD_I2C_PORT,
         .pin_d7 = 40, .pin_d6 = 38, .pin_d5 = 12, .pin_d4 = 14,
         .pin_d3 = 15, .pin_d2 = 16, .pin_d1 = 18, .pin_d0 = 21,
         .pin_vsync = 42, .pin_href = 17, .pin_pclk = 13,
