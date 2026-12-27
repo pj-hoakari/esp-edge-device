@@ -72,7 +72,8 @@ python tools/flash_debugprobe.py --port PORT
 - Pico debugprobe は GP4→GPIO44（RX）、GP5→GPIO43（TX）、GND 共通。
   書き込み時は IO0=GND、終了後は IO0 を外して EN リセット。新基板では CH340G の UART と
   直結しているため、通常は J2 の CH340G を使い、debugprobe 使用時は CH340G 側を
-  切り離すかモジュール端子へ直接接続する（リセット/BOOT ボタン・テスト点はない）。
+  切り離すかモジュール端子へ直接接続する。新基板にはタクトボタンはなく、
+  TP4(/EN)・TP5(/GPIO0)・TP8(/U0TXD)・TP9(/U0RXD)・GND のテストパッドで操作・観測する。
 - NVS 暗号化へ移行するときは全消去して再プロビジョニングする。
   `nvs_keys` だけを消してはいけない。
 

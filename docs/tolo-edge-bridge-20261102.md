@@ -246,7 +246,8 @@ python tools/flash_serial.py --port PORT --build-dir build-fast
 
 `--after no_reset` などが必要なボードでは指定する。2026-12-18 改訂の新基板は
 J2 の USB-C → CH340G → UART0 で、`flash_serial.py` の既定の DTR/RTS 自動リセットと
-`--after hard_reset` が使える（ボタン・テスト点はない）。Pico debugprobe の UART 経由は
+`--after hard_reset` が使える（タクトボタンはなく、TP4(/EN)・TP5(/GPIO0) のテストパッドで手動操作）。
+Pico debugprobe の UART 経由は
 `tools/flash_debugprobe.py` を使う（no-reset と CDC のタイムアウト制御が必要なため）。
 新基板で debugprobe を使う場合は CH340G の UART と並列にならないよう切り離す。
 
