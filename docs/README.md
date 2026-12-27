@@ -16,6 +16,7 @@
 | [`circuit-review-20261218.md`](circuit-review-20261218.md) | 回路レビューの指摘、修正済み事項、残るリスクと実測項目 |
 | [`wifi-enterprise-20261102.md`](wifi-enterprise-20261102.md) | 802.1X/EAP、証明書・鍵・PAC の登録 |
 | [`pcb-review-20261026.md`](pcb-review-20261026.md) | 基板の成立条件、製造前に直す箇所、未解決事項 |
+| [`jlcpcb-production.md`](jlcpcb-production.md) | JLCPCB 基板製造データの生成手順・発注条件・DFM 確認 |
 
 ## 調査・測定の記録
 

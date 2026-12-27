@@ -205,6 +205,7 @@ Git 操作は既存リポジトリを前提にし、依頼なしに初期化し�
 - `docs/tolo-edge-bridge-20261102.md` — Firestore シグナリング、認可、Firestore 契約。
 - `docs/nvs-encryption.md` — NVS 暗号化、パーティション、移行、セキュアビルド。
 - `docs/pcb-review-20261026.md` — 基板の成立条件と未解決事項。
+- `docs/jlcpcb-production.md` — JLCPCB 基板製造データの生成手順、発注条件、DFM 確認。
 - `docs/power-input.md` — USB Type-C 給電と CC 抵抗。
 - `docs/akizuki-bom.md` — 秋月電子の部品選定、回路改訂、検証済み・専用フットプリント。
 - `docs/circuit-review-20261218.md` — 回路レビューの指摘事項、修正済み事項、残るリスク。

@@ -53,6 +53,7 @@ python tools/flash_serial.py --port PORT
 - [`docs/tolo-edge-bridge-20261102.md`](docs/tolo-edge-bridge-20261102.md) —
   Firestore シグナリングと認可。
 - [`docs/pcb-review-20261026.md`](docs/pcb-review-20261026.md) — 基板の未解決事項。
+- [`docs/jlcpcb-production.md`](docs/jlcpcb-production.md) — JLCPCB 基板製造データの生成と発注条件。
 - [`docs/nvs-encryption.md`](docs/nvs-encryption.md) — NVS 暗号化とセキュアビルド。
 - [`AGENTS.md`](AGENTS.md) — 開発時のルールとコマンド。
 
