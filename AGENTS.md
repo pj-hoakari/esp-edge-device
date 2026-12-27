@@ -31,7 +31,8 @@ KiCad の基板設計と ESP-IDF ファームウェアを同じリポジトリ�
 
 現行の前提:
 
-- モジュールは ESP32-S3-WROOM-1-N8R8（Flash 8MB / PSRAM 8MB）。
+- モジュールは ESP32-S3-WROOM-1-N16R8（Flash 16MB / PSRAM 8MB、2026-12-18 回路図改訂）。
+  N8R8 は秋月電子で確認できなかったため N16R8 を採用している。
   カメラは VID:PID `349C:3307`。
 - 映像は 1280×720 MJPEG の JPEG を再圧縮せず、`jpeg` DataChannel で送る。
   目標 10fps、最低 6fps。
@@ -43,7 +44,19 @@ KiCad の基板設計と ESP-IDF ファームウェアを同じリポジトリ�
 - Wi-Fi・Edge Bridge・IdP・Firebase・edgeDeviceId は UART0（115200bps）の
   `wifi` / `signaling` / `cloud` で NVS に保存する。NVS は既定で XTS-AES 暗号化。
 - 解像度は HD 固定。Kconfig にも解像度を下げる項目は置かない。
-- `U2`（AZ1117CH-3.3TRG1）は 1=GND、2 とタブ=OUT、3=IN。旧 AP7361C と異なる。
+- `U2`（TPS1117LV33S、2026-12-18 回路図改訂）は 1=GND、2 とタブ=OUT、3=IN。
+  AZ1117CH と同じ配列で、旧 AP7361C とは異なる（旧対応は 1→3、2→1、3→2）。
+  ドロップアウトと入出力容量条件（各 6.8µF 以上）を確認する。
+- `J2` の USB-C はシリアル兼 5V 電源入力。D+/D− は CH340G に接続し、
+  VBUS は F1 を介して +5V へ、カメラ VBUS は F2 を介して J1 へ供給する。
+  基板レイアウトは 2026-12-27 改訂で 49.6×31.5mm（コア 49.6×27.0mm + 右下取り付けタブ）、
+  両面実装（上面6・下面25の31部品）、M2取り付け穴2（基板のみ）、テストパッド14（基板のみ）・
+  F.Cu/B.Cu の GND ベタ＋U2 周囲の局部 +3.3V ベタ・全配線（実機検証は未実施）。
+  R8 1kΩ は Q1 コレクタ–EN 間の直列抵抗で C3 放電ピークを RTS# 4mA 定格内に制限する。
+  テストパッドは上面 TP1〜TP6（+5V、+3.3V、GND、/EN、/GPIO0、J2 VBUS）、
+  下面 TP7〜TP14（/CAM_VBUS、/U0TXD、/U0RXD、/CH340_DTR、/CH340_RTS、/XI、/XO、GND）。
+  C3 はリファレンス文字をシルク非表示とし、BOM/位置情報で識別する。
+  Q1/Q2 は SMD の 2SC2712-GR（SOT-23、1=B・2=E・3=C）。
 
 ## コマンド
 
@@ -74,7 +87,10 @@ python tools/flash_debugprobe.py --port PORT
   `nvs_keys` だけを消してはいけない。
 - 本番相当は `sdkconfig.secure.defaults` を使う。eFuse の HMAC 鍵はやり直せない。
 - Pico debugprobe は GP4→GPIO44（RX）、GP5→GPIO43（TX）、GND 共通。
-  書き込み時は IO0=GND、終了後は IO0 を外して EN リセット。
+  書き込み時は IO0=GND、終了後は IO0 を外して EN リセット。新基板では CH340G の
+  UART0 と直結しているため、debugprobe 使用時は CH340G 側を切り離すかモジュール
+  端子へ直接接続する。テストパッドは上面 TP4(/EN)・TP5(/GPIO0)・TP3(GND)、
+  下面 TP8(/U0TXD)・TP9(/U0RXD)・TP14(GND) を使える。通常は J2 の CH340G を使う。
 - 詳細は `esp_webcam/README.md` と `docs/tolo-edge-bridge-20261102.md`。
 
 ### ホストテスト
@@ -103,8 +119,8 @@ kicad-cli pcb drc --schematic-parity --exit-code-violations \
 ```
 
 - `kicad-cli` が PATH にない場合は、インストール先を確認して PATH を通す。
-- 2026-11-16 時点: ERC 0、未配線 0、回路図不一致 0、DRC 14 件
-  （穴径 12・シルク 2）。既知分と新規分を区別する。
+- 2026-12-18 時点: ERC 0、未配線 0、回路図不一致 0、DRC 0。
+  2026-11-16 時点の旧基板は DRC 14 件（穴径 12・シルク 2）だった。
 - 違反を隠すために除外設定を足したり、根拠なく未接続マークや PWR_FLAG を
   追加したりしない。
 
@@ -119,7 +135,7 @@ kicad-cli pcb drc --schematic-parity --exit-code-violations \
 - 専用シンボルは `board/esp_webcam.kicad_sym` と `board/sym-lib-table` で管理する。
 - 電気仕様は採用する正確な型番のメーカー資料で確認し、URL・版・根拠を残す。
   推測で定数やピンを決めない。
-- BOM は JLCPCB/LCSC 番号とメーカー型番を持つ。選定根拠は `docs/jlc-bom.md`。
+- BOM は秋月電子の通販コードとメーカー型番を持つ。選定根拠は `docs/akizuki-bom.md`。
 - 一時レポートは一時ディレクトリへ出す。製造データで設計ソースを上書きしない。
 - アンテナの銅箔禁止領域、USB コネクタの機械寸法、電源配線幅、GND の連続性を
   確認する。
@@ -130,9 +146,10 @@ kicad-cli pcb drc --schematic-parity --exit-code-violations \
 
 - ESP32-S3 はカメラを接続する USB ホスト。カメラへの VBUS 給電、電流制限、
   逆流・ESD 対策まで設計に含める。
-- 内蔵 USB PHY は GPIO19/20。USB Serial/JTAG・書き込み・デバッグとの競合を
-  確認する。カメラ接続中は USB Serial/JTAG が見えなくなるため、書き込み時は
-  カメラを外す。
+- 内蔵 USB PHY は GPIO19/20。新基板はこの PHY をカメラ用 USB ホストに専用し、
+  書き込み・設定は J2 USB-C → CH340G → UART0（GPIO43/44）で行う。
+  内蔵 USB Serial/JTAG はカメラ接続中に見えなくなるため、旧基板で内蔵 USB を
+  書き込みに使う場合だけカメラを外す。CH340G と Pico debugprobe を並列接続しない。
 - 目標の解像度・fps・消費電流から USB 帯域、Wi-Fi 帯域、PSRAM、電源のピーク電流を
   見積もる。
 - 「UVC 対応」だけで任意のカメラが動くと扱わない。フォーマット・解像度・fps・
@@ -193,8 +210,10 @@ Git 操作は既存リポジトリを前提にし、依頼なしに初期化し�
 - `docs/tolo-edge-bridge-20261102.md` — Firestore シグナリング、認可、Firestore 契約。
 - `docs/nvs-encryption.md` — NVS 暗号化、パーティション、移行、セキュアビルド。
 - `docs/pcb-review-20261026.md` — 基板の成立条件と未解決事項。
+- `docs/jlcpcb-production.md` — JLCPCB 基板製造データの生成手順、発注条件、DFM 確認。
 - `docs/power-input.md` — USB Type-C 給電と CC 抵抗。
-- `docs/jlc-bom.md` — JLCPCB/LCSC の部品選定。
+- `docs/akizuki-bom.md` — 秋月電子の部品選定、回路改訂、検証済み・専用フットプリント。
+- `docs/circuit-review-20261218.md` — 回路レビューの指摘事項、修正済み事項、残るリスク。
 - `docs/regulator-review.md` — レギュレータ U2 の選定根拠。
 - `docs/camera-349c-3307.md` — カメラの descriptor 調査。
 - `docs/webrtc-performance-20261101.md`、`docs/webrtc-profile-20261101.md` — 性能測定。

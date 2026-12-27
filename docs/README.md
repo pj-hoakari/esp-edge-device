@@ -10,10 +10,13 @@
 | --- | --- |
 | [`nvs-encryption.md`](nvs-encryption.md) | NVS 暗号化、パーティション、移行、セキュアビルド |
 | [`tolo-edge-bridge-20261102.md`](tolo-edge-bridge-20261102.md) | Firestore シグナリング、Device Authorization、認可失敗時の扱い |
-| [`power-input.md`](power-input.md) | USB-C 5V 電源入力、CC 抵抗、J2 |
+| [`power-input.md`](power-input.md) | USB-C シリアル兼 5V 電源入力、CC 抵抗、F1/F2、J2 |
 | [`regulator-review.md`](regulator-review.md) | 3.3V レギュレータ U2 の選定とピン配列 |
+| [`akizuki-bom.md`](akizuki-bom.md) | 秋月電子の部品表、CH340G 回路改訂、検証済み・専用フットプリント |
+| [`circuit-review-20261218.md`](circuit-review-20261218.md) | 回路レビューの指摘、修正済み事項、残るリスクと実測項目 |
 | [`wifi-enterprise-20261102.md`](wifi-enterprise-20261102.md) | 802.1X/EAP、証明書・鍵・PAC の登録 |
 | [`pcb-review-20261026.md`](pcb-review-20261026.md) | 基板の成立条件、製造前に直す箇所、未解決事項 |
+| [`jlcpcb-production.md`](jlcpcb-production.md) | JLCPCB 基板製造データの生成手順・発注条件・DFM 確認 |
 
 ## 調査・測定の記録
 
@@ -23,7 +26,6 @@
 | ファイル | 内容 |
 | --- | --- |
 | [`camera-349c-3307.md`](camera-349c-3307.md) | 対象カメラの descriptor 調査（2026-10-31） |
-| [`jlc-bom.md`](jlc-bom.md) | JLCPCB 部品表と SMD 化の履歴（2026-10-26） |
 | [`webrtc-performance-20261101.md`](webrtc-performance-20261101.md) | WebRTC 送信高速化の設計と 30 秒測定（2026-11-01） |
 | [`webrtc-profile-20261101.md`](webrtc-profile-20261101.md) | 暗号・バースト・UDP 受信待ちの実機比較（2026-11-01） |
 | [`webrtc-profile-20261101.json`](webrtc-profile-20261101.json) | 上記の集計データ |

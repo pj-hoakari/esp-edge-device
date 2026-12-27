@@ -6,9 +6,10 @@ Refresh Token を NVS に保存する。既定ビルドは ESP-IDF の NVS 暗�
 
 ## パーティション
 
-8MB フラッシュ用の `esp_webcam/partitions.csv` を使う。`factory` の
-オフセットとサイズは従来の `partitions_singleapp_large.csv` と同じで、
-既存のアプリ配置を変えない。
+8MB フラッシュ用の `esp_webcam/partitions.csv` を使う（2026-12-18 現在、
+N16R8 モジュールでも `CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y` のまま 8MB 設定で
+使用しており、16MB 化は未実施）。`factory` のオフセットとサイズは従来の
+`partitions_singleapp_large.csv` と同じで、既存のアプリ配置を変えない。
 
 | 名前 | 種別 | オフセット | サイズ | 用途 |
 | --- | --- | --- | --- | --- |

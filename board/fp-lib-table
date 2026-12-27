@@ -1,0 +1,1 @@
+(fp_lib_table (version 7) (lib (name "esp_webcam") (type "KiCad") (uri "${KIPRJMOD}/esp_webcam.pretty") (options "") (descr "Project footprints for esp_webcam")))
